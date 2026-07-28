@@ -17,7 +17,7 @@
     /** @type {Record<string, { paywallSelectors?: string[], removeSelectors?: string[], paywallText?: string[] }>} */
     const paywalls = {
         "www.theatlantic.com": {
-            paywallText: ["Already a subscriber?"],
+            paywallText: ["Already a subscriber?", "already have an account"],
         },
         "www.newyorker.com": {
             paywallText: ["Already a subscriber?"],
@@ -128,9 +128,52 @@
         promptRedirect();
     }
 
-    function applyConfig(config) {
+    function getPageText(root = document.body) {
+        let text = "";
+
+        function traverse(node) {
+            if (node.nodeType === Node.TEXT_NODE) {
+                text += node.textContent + " ";
+                return;
+            }
+
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                // Skip invisible or non-text elements if needed
+                if (["SCRIPT", "STYLE", "NOSCRIPT"].includes(node.tagName)) {
+                    return;
+                }
+
+                // Traverse light DOM children
+                let child = node.firstChild;
+                while (child) {
+                    traverse(child);
+                    child = child.nextSibling;
+                }
+
+                // Traverse shadow DOM if present
+                if (node.shadowRoot) {
+                    let shadowChild = node.shadowRoot.firstChild;
+                    while (shadowChild) {
+                        traverse(shadowChild);
+                        shadowChild = shadowChild.nextSibling;
+                    }
+                }
+            }
+        }
+
+        traverse(root);
+        return text.replace(/\s+/g, " ").trim();
+    }
+
+    function applyConfig() {
         if (cancelled) {
             console.log("Operation cancelled by user.");
+            return;
+        }
+
+        const config = paywalls[window.location.hostname];
+        if (!config) {
+            console.log(`No paywall configuration found for ${window.location.hostname}`);
             return;
         }
 
@@ -139,7 +182,7 @@
         });
 
         const hasPaywallElements = config.paywallSelectors?.some((sel) => document.querySelector(sel));
-        const pageText = document.body.innerText.toLowerCase();
+        const pageText = getPageText().toLowerCase();
         const hasPaywallText = config.paywallText?.some((text) => pageText.includes(text.toLowerCase()));
 
         if (hasPaywallElements || hasPaywallText) {
@@ -147,14 +190,8 @@
         }
     }
 
-    const config = paywalls[window.location.hostname];
-    if (!config) {
-        console.log("No paywall configuration found for this site.");
-        return;
-    }
-
     // Apply immediately on page load
-    applyConfig(config);
+    applyConfig();
 
     // Promise-based interval function
     const runInterval = async () => {
@@ -166,7 +203,7 @@
                 intervalCount++;
                 console.log(`Interval check ${intervalCount}/${maxIntervalChecks}`);
 
-                applyConfig(config);
+                applyConfig();
 
                 // After 2s (4 checks), clear interval and resolve the promise
                 if (intervalCount >= maxIntervalChecks) {
@@ -182,8 +219,8 @@
 
     // Set up mutation observer for continued monitoring
     const observer = new MutationObserver(() => {
-        applyConfig(config);
+        applyConfig();
     });
 
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true });
 })();
