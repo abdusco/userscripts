@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Refined Hacker News - Essential Features
 // @namespace    https://github.com/plibither8/refined-hacker-news
-// @version      1.2
+// @version      1.3
 // @description  Essential Hacker News enhancements: reply without leaving page, keyboard navigation, easy favorites, and hover info
 // @author       Mihir Chaturvedi (converted to userscript)
 // @match        https://news.ycombinator.com/*
@@ -1096,15 +1096,30 @@
         const treeContainer = document.querySelector(".comment-tree");
         if (!treeContainer) return false;
 
+        function parseAge(ageEl) {
+            const title = (ageEl.getAttribute("title") || "").trim();
+            if (!title) return null;
+
+            const [iso, unix] = title.split(/\s+/);
+
+            // newer HN markup appends unix seconds: "<iso> <unix-seconds>"
+            if (unix && /^\d{9,}$/.test(unix)) return parseInt(unix, 10);
+
+            if (!iso) return null;
+
+            // offset-less ISO from HN is UTC; bare Date.parse would read it as local time
+            const hasOffset = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(iso);
+            const ms = Date.parse(hasOffset ? iso : iso + "Z");
+            return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+        }
+
         const commentData = comments
             .map((row) => {
                 const ageEl = row.querySelector(".age");
                 const indEl = row.querySelector("td.ind");
                 if (!ageEl || !indEl) return null;
 
-                const title = ageEl.getAttribute("title") || "";
-                const timestampMatch = title.match(/(\d+)\s*$/);
-                const timestamp = timestampMatch ? parseInt(timestampMatch[1], 10) : null;
+                const timestamp = parseAge(ageEl);
                 const indent = parseInt(indEl.getAttribute("indent") || "0", 10);
 
                 return {
@@ -1224,6 +1239,12 @@
         const minTimestamp = Math.min(...timestamps);
         const maxTimestamp = Math.max(...timestamps);
 
+        // guard: nothing to slide over (single comment, or all in the same second)
+        if (maxTimestamp <= minTimestamp) return false;
+
+        const sliderMax = maxTimestamp + 60; // keep the last comment reachable with step=60
+        const sliderStep = 60;
+
         const panel = document.createElement("details");
         panel.className = "__rhn__date-filter-panel";
 
@@ -1237,7 +1258,7 @@
                 <span class="__rhn__date-filter-title">Filter thread by date</span>
                 <button type="button" class="__rhn__date-filter-reset">Reset</button>
             </div>
-            <input type="range" class="__rhn__date-filter-slider" min="${minTimestamp}" max="${maxTimestamp}" value="${minTimestamp}" step="1">
+            <input type="range" class="__rhn__date-filter-slider" min="${minTimestamp}" max="${sliderMax}" value="${minTimestamp}" step="${sliderStep}">
             <div class="__rhn__date-filter-range">
                 <span>${formatDate(minTimestamp)}</span>
                 <span>${formatDate(maxTimestamp)}</span>
