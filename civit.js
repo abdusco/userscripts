@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Civitai Masonry Feed - Ultra Edition v4.5
+// @name         Civitai Masonry Feed - Ultra Edition v4.17
 // @namespace    http://tampermonkey.net/
-// @version      4.5
+// @version      4.17
 // @description  Restored Cursor Persistence + Scoped UI + Persistent Filter
 // @author       Assistant
 // @match        https://civitai.com/*
@@ -587,6 +587,12 @@
     overlay.append(topPager, grid, bottomPager);
     wrapper.append(overlay, navBar, zoomDialog);
     document.body.append(wrapper);
+    const imageDownloadIndicator = document.createElement("div");
+    imageDownloadIndicator.className = "zzzp-civit-ui zzzp-image-download zzzp-hidden";
+    imageDownloadIndicator.setAttribute("role", "status");
+    imageDownloadIndicator.innerHTML = '<span class="zzzp-spinner"></span> Downloading';
+    document.body.append(imageDownloadIndicator);
+    const imageDownloadSpinner = new Spinner({ el: imageDownloadIndicator });
 
     // --- 4. DATA HANDLING ---
     const fetchImages = async (reset = false) => {
@@ -662,6 +668,61 @@
         setTimeout(() => el.remove(), 3000);
     };
 
+    const tagSearchDialog = document.createElement("dialog");
+    tagSearchDialog.className = "zzzp-civit-ui zzzp-tag-search";
+    tagSearchDialog.setAttribute("aria-label", "Search tags");
+    const tagSearchInput = document.createElement("input");
+    tagSearchInput.type = "search";
+    tagSearchInput.placeholder = "Search tags";
+    tagSearchInput.setAttribute("aria-label", "Search tags");
+    const tagSearchResults = document.createElement("div");
+    tagSearchResults.className = "zzzp-tag-search-results";
+    tagSearchDialog.append(tagSearchInput, tagSearchResults);
+    document.body.append(tagSearchDialog);
+    let tagSearchTimer;
+    let tagSearchSequence = 0;
+    tagSearchInput.addEventListener("input", () => {
+        clearTimeout(tagSearchTimer);
+        const sequence = ++tagSearchSequence;
+        const query = tagSearchInput.value.trim();
+        tagSearchResults.replaceChildren();
+        if (!query) return;
+        tagSearchTimer = setTimeout(async () => {
+            try {
+                const input = encodeURIComponent(JSON.stringify({ json: { query, limit: 20 } }));
+                const response = await fetch(`/api/trpc/tag.getAll?input=${input}`, { credentials: "include" });
+                if (!response.ok) throw new Error(`Tag search failed: ${response.status}`);
+                const tags = (await response.json())?.result?.data?.json?.items || [];
+                if (sequence !== tagSearchSequence || !tagSearchDialog.open) return;
+                tagSearchResults.replaceChildren(...tags.map((tag) => {
+                    const link = document.createElement("a");
+                    const url = new URL(location.href);
+                    if (/^\/images\/\d+/.test(url.pathname)) url.pathname = "/images";
+                    url.searchParams.delete("tag");
+                    url.searchParams.set("tags", tag.id);
+                    url.searchParams.delete("cursor");
+                    url.searchParams.delete("page");
+                    url.hash = "";
+                    link.href = url.href;
+                    link.textContent = tag.name;
+                    return link;
+                }));
+            } catch (error) {
+                if (sequence === tagSearchSequence) tagSearchResults.textContent = "Could not search tags";
+                console.error(error);
+            }
+        }, 200);
+    });
+    tagSearchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && tagSearchResults.querySelector("a")) {
+            e.preventDefault();
+            tagSearchResults.querySelector("a").click();
+        } else if (e.key === "ArrowDown" && tagSearchResults.querySelector("a")) {
+            e.preventDefault();
+            tagSearchResults.querySelector("a").focus();
+        }
+    });
+
     const confirmLargeDownload = (size, filename) =>
         new Promise((resolve) => {
             const dialog = document.createElement("dialog");
@@ -682,32 +743,148 @@
             download.textContent = "Download";
             form.append(cancel, download);
             dialog.append(message, form);
-            dialog.addEventListener("close", () => {
-                resolve(dialog.returnValue === "download");
-                dialog.remove();
-            }, { once: true });
-            wrapper.appendChild(dialog);
+            dialog.addEventListener(
+                "close",
+                () => {
+                    resolve(dialog.returnValue === "download");
+                    dialog.remove();
+                },
+                { once: true },
+            );
+            document.body.appendChild(dialog);
             dialog.showModal();
         });
 
     const triggerDownload = async (cardOverride) => {
-        const card = cardOverride || getActiveCard();
+        const card = cardOverride || (isEnabled ? getActiveCard() : getImageViewCard());
         if (!card) return;
         const id = card.dataset.id.split(".")[0];
-        const fname = `AI -- @civitai -- by ${card.dataset.user} -- ${card.dataset.date}__${id}.jpeg`;
-        await spinner.spin(async () => {
+        await (isEnabled ? spinner : imageDownloadSpinner).spin(async () => {
+            let user = card.dataset.user;
+            let date = card.dataset.date;
+            if (!user || user === "unknown" || !date || date === "unknown") {
+                try {
+                    const input = encodeURIComponent(JSON.stringify({ json: { id: Number(id) } }));
+                    const response = await fetch(`/api/trpc/image.get?input=${input}`, { credentials: "include" });
+                    if (!response.ok) throw new Error(`Image metadata failed: ${response.status}`);
+                    const metadata = (await response.json())?.result?.data?.json;
+                    user = metadata?.user?.username || user || "unknown";
+                    date = metadata?.createdAt?.slice(0, 10) || date || "unknown";
+                } catch (error) {
+                    console.warn("Could not load image metadata", error);
+                }
+            }
             const res = await fetch(
                 `https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/${card.dataset.hash}/format=jpeg,quality=90,optimized=true/${id}.jpeg`,
             );
+            if (!res.ok) throw new Error(`Download failed: ${res.status}`);
             const blob = await res.blob();
+            const extension =
+                {
+                    "image/jpeg": "jpeg",
+                    "image/webp": "webp",
+                    "image/png": "png",
+                    "image/gif": "gif",
+                    "image/avif": "avif",
+                }[blob.type.split(";")[0].trim().toLowerCase()] || "jpeg";
+            const fname = `AI -- @civitai -- by ${user || "unknown"} -- ${date || "unknown"}__${id}.${extension}`;
             if (blob.size > 3_000_000 && !(await confirmLargeDownload(blob.size, fname))) return;
             const a = document.createElement("a");
             a.href = URL.createObjectURL(blob);
             a.download = fname;
             a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
             toast(`Downloaded ${fname}`);
         });
     };
+
+    const getImageViewCard = () => {
+        const id = location.pathname.match(/^\/images\/(\d+)/)?.[1];
+        if (!id) return null;
+        const scope = document.querySelector('[data-modal-content][role="dialog"]') || document.querySelector("main");
+        if (!scope) return null;
+        const img = [...scope.querySelectorAll('img[src*="image.civitai.com/"]')]
+            .filter((el) => el.currentSrc.includes("/original=true/"))
+            .map((el) => ({ el, rect: el.getBoundingClientRect() }))
+            .filter(
+                ({ rect }) =>
+                    rect.width > 150 && rect.height > 150 && rect.left < innerWidth && rect.right > 0 && rect.top < innerHeight && rect.bottom > 0,
+            )
+            .sort((a, b) => {
+                const visibleArea = (rect) =>
+                    Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
+                    Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
+                return visibleArea(b.rect) - visibleArea(a.rect);
+            })[0]?.el;
+        const hash = img?.currentSrc.match(/image\.civitai\.com\/[^/]+\/([^/]+)\//)?.[1];
+        if (!hash) return null;
+        const userLink = scope.querySelector('a[href*="/user/"]');
+        const user = userLink?.getAttribute("href")?.match(/\/user\/([^/]+)/)?.[1] || "unknown";
+        const date = scope.querySelector("time[datetime]")?.getAttribute("datetime")?.slice(0, 10) || "unknown";
+        return { dataset: { id, hash, user, date } };
+    };
+
+    const getHoveredFeedCard = () => {
+        const item = document.querySelector('[data-masonry-item]:hover');
+        const link = item?.querySelector('a[href^="/images/"]');
+        const id = link?.getAttribute("href")?.match(/^\/images\/(\d+)/)?.[1];
+        const img = link?.querySelector('img[src*="image.civitai.com/"]');
+        const hash = (img?.currentSrc || img?.src)?.match(/image\.civitai\.com\/[^/]+\/([^/]+)\//)?.[1];
+        if (!id || !hash) return null;
+        const userLink = item.querySelector('a[href*="/user/"]');
+        const user = userLink?.getAttribute("href")?.match(/\/user\/([^/]+)/)?.[1] || "unknown";
+        const date = item.querySelector("time[datetime]")?.getAttribute("datetime")?.slice(0, 10) || "unknown";
+        return { dataset: { id, hash, user, date } };
+    };
+
+    let altTapPending = false;
+    const originalTagLinks = new WeakMap();
+    const updateTagLinks = () => {
+        const active = document.documentElement.classList.contains("zzzp-alt-tags") && /^\/images\/\d+/.test(location.pathname);
+        for (const tag of document.querySelectorAll('a[data-activity="tag-click:image"]')) {
+            if (!active) {
+                if (originalTagLinks.has(tag)) {
+                    tag.setAttribute("href", originalTagLinks.get(tag));
+                    originalTagLinks.delete(tag);
+                }
+                continue;
+            }
+            const scope = tag.closest('[data-modal-content][role="dialog"]') || tag.closest("main") || document;
+            const userLink = scope.querySelector('a[href*="/user/"][href*="/images"]') || scope.querySelector('a[href*="/user/"]');
+            const username = userLink && new URL(userLink.href, location.href).pathname.match(/^\/user\/([^/]+)/)?.[1];
+            const originalHref = originalTagLinks.get(tag) || tag.getAttribute("href");
+            const tagParams = new URL(originalHref, location.href).searchParams;
+            const tagId = tagParams.get("tags") || tagParams.get("tag");
+            if (!username || !tagId) continue;
+            const url = new URL(`/user/${username}/images`, location.href);
+            url.searchParams.set("tags", tagId);
+            if (!originalTagLinks.has(tag)) originalTagLinks.set(tag, originalHref);
+            const href = url.pathname + url.search;
+            if (tag.getAttribute("href") !== href) tag.setAttribute("href", href);
+        }
+    };
+    new MutationObserver(updateTagLinks).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("keyup", (e) => {
+        if (e.key !== "Alt") return;
+        if (altTapPending && /^\/images\/\d+/.test(location.pathname)) {
+            document.documentElement.classList.toggle("zzzp-alt-tags");
+            updateTagLinks();
+        }
+        altTapPending = false;
+    });
+    window.addEventListener("blur", () => {
+        altTapPending = false;
+    });
+    document.addEventListener(
+        "click",
+        (e) => {
+            altTapPending = false;
+            if (!(e.target instanceof Element)) return;
+            const tag = e.target.closest('a[data-activity="tag-click:image"]');
+            if (tag && originalTagLinks.has(tag)) e.stopPropagation();
+        },
+        true,
+    );
 
     const getOptimizedFullResUrl = (hash, id, format = CONFIG.zoomFormat) => {
         const ext = format === "webp" ? "webp" : "jpeg";
@@ -733,9 +910,11 @@
     };
 
     const ensureHeaderToggleButton = () => {
-        const logoEl = [...document.querySelectorAll('[class*="Logo"], header a[href="/"], [role="banner"] a[href="/"]')]
-            .find((el) => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
-        const parent = (logoEl?.closest("a") || logoEl)?.parentElement || document.body;
+        const logoEl = [...document.querySelectorAll('[class*="Logo"], header a[href="/"], [role="banner"] a[href="/"]')].find(
+            (el) => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0,
+        );
+        const pro = [...document.querySelectorAll('header a[href="/purchase/buzz"]')].find((el) => el.getBoundingClientRect().width > 0);
+        const parent = pro?.parentElement || (logoEl?.closest("a") || logoEl)?.parentElement || document.body;
 
         let btn = document.getElementById("zzzp-header-toggle-btn");
         if (!btn) {
@@ -746,7 +925,8 @@
             btn.addEventListener("click", () => setOverlayEnabled(!isEnabled));
         }
 
-        if (btn.parentElement !== parent) parent.appendChild(btn);
+        if (pro && pro.nextElementSibling !== btn) pro.after(btn);
+        else if (!pro && btn.parentElement !== parent) parent.appendChild(btn);
         btn.textContent = isEnabled ? "Masonry ON" : "Masonry";
         btn.classList.toggle("is-on", isEnabled);
         btn.classList.toggle("zzzp-header-toggle-floating", parent === document.body);
@@ -837,52 +1017,100 @@
         ensureHeaderToggleButton();
     }, 2000);
 
-    window.addEventListener("keydown", (e) => {
-        if (wrapper.querySelector(".zzzp-download-dialog[open]")) return;
-        if (e.target.tagName === "INPUT") return;
-        if (e.altKey && e.code === "KeyV") {
-            setOverlayEnabled(!isEnabled);
-            return;
-        }
-        if (!isEnabled) return;
-        if (e.code === "KeyJ") {
-            if (e.altKey) {
-                goToNextPage();
-            } else if (currentIndex < itemsData.length - 1) {
-                currentIndex++;
-                updateFocus();
+    window.addEventListener(
+        "keydown",
+        (e) => {
+            if (e.key === "Alt" && !e.repeat) {
+                altTapPending =
+                    !e.ctrlKey &&
+                    !e.metaKey &&
+                    !e.shiftKey &&
+                    !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]'));
+            } else if (e.key !== "Alt") {
+                altTapPending = false;
             }
-        } else if (e.code === "KeyK") {
-            if (e.altKey) {
-                goToPrevPage();
-            } else if (currentIndex > 0) {
-                currentIndex--;
-                updateFocus();
+            if (document.querySelector(".zzzp-download-dialog[open]")) return;
+            if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+            if (tagSearchDialog.open) return;
+            if (e.key === "/" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                e.preventDefault();
+                tagSearchDialog.showModal();
+                tagSearchInput.focus();
+                return;
             }
-        } else if (e.code === "KeyH" && e.altKey) {
-            fetchImages(true);
-        } else if (e.code === "KeyU" && e.altKey) {
-            openActiveCardUserPage();
-        } else if (e.code === "Comma" || (e.altKey && e.code === "KeyD")) triggerDownload();
-        else if (e.code === "KeyZ") {
-            if (zoomDialog.open) closeZoom();
-            else {
-                const card = getActiveCard();
-                if (!card) return;
-                const id = card.dataset.id && card.dataset.id.split(".")[0];
-                const hash = card.dataset.hash;
-                if (!id || !hash) return;
-                const preferredUrl = getOptimizedFullResUrl(hash, id, CONFIG.zoomFormat);
-                const fallbackUrl = getOptimizedFullResUrl(hash, id, "jpeg");
-                zoomImg.onerror = () => {
-                    if (zoomImg.src !== fallbackUrl) zoomImg.src = fallbackUrl;
-                };
-                zoomImg.src = preferredUrl;
-                zoomDialog.showModal();
-                zoomActive = true;
+            if (e.code === "Period" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                if (zoomDialog.open) {
+                    e.preventDefault();
+                    closeZoom();
+                    return;
+                }
+                const imageDialog = /^\/images\/\d+/.test(location.pathname) && document.querySelector('[data-modal-content][role="dialog"]');
+                const closeButton = imageDialog && imageDialog.querySelector("button.mantine-CloseButton-root");
+                if (closeButton) {
+                    e.preventDefault();
+                    closeButton.click();
+                    return;
+                }
             }
-        }
-    });
+            if (e.altKey && e.code === "KeyV") {
+                setOverlayEnabled(!isEnabled);
+                return;
+            }
+            if (!isEnabled) {
+                const card = e.code === "Comma" && (getImageViewCard() || getHoveredFeedCard());
+                if (card) {
+                    e.preventDefault();
+                    triggerDownload(card).catch((error) => {
+                        console.error(error);
+                        toast("Download failed");
+                    });
+                }
+                return;
+            }
+            if (e.code === "KeyJ") {
+                if (e.altKey) {
+                    goToNextPage();
+                } else if (currentIndex < itemsData.length - 1) {
+                    currentIndex++;
+                    updateFocus();
+                }
+            } else if (e.code === "KeyK") {
+                if (e.altKey) {
+                    goToPrevPage();
+                } else if (currentIndex > 0) {
+                    currentIndex--;
+                    updateFocus();
+                }
+            } else if (e.code === "KeyH" && e.altKey) {
+                fetchImages(true);
+            } else if (e.code === "KeyU" && e.altKey) {
+                openActiveCardUserPage();
+            } else if (e.code === "Comma" || (e.altKey && e.code === "KeyD"))
+                triggerDownload().catch((error) => {
+                    console.error(error);
+                    toast("Download failed");
+                });
+            else if (e.code === "KeyZ") {
+                if (zoomDialog.open) closeZoom();
+                else {
+                    const card = getActiveCard();
+                    if (!card) return;
+                    const id = card.dataset.id && card.dataset.id.split(".")[0];
+                    const hash = card.dataset.hash;
+                    if (!id || !hash) return;
+                    const preferredUrl = getOptimizedFullResUrl(hash, id, CONFIG.zoomFormat);
+                    const fallbackUrl = getOptimizedFullResUrl(hash, id, "jpeg");
+                    zoomImg.onerror = () => {
+                        if (zoomImg.src !== fallbackUrl) zoomImg.src = fallbackUrl;
+                    };
+                    zoomImg.src = preferredUrl;
+                    zoomDialog.showModal();
+                    zoomActive = true;
+                }
+            }
+        },
+        true,
+    );
 
     const updateFocus = () => {
         itemsData.forEach((el) => el.classList.remove("active"));
@@ -909,6 +1137,13 @@
     style.id = "zzzp-civit-style";
     style.innerHTML = `
         .zzzp-hidden { display: none !important; }
+        .zzzp-tag-search { width: min(440px, 90vw); padding: 16px; border: 1px solid #373a40; border-radius: 8px; background: #1a1b1e; color: #fff; }
+        .zzzp-tag-search::backdrop { background: rgba(0,0,0,0.7); }
+        .zzzp-tag-search input { box-sizing: border-box; width: 100%; padding: 10px; border: 1px solid #495057; border-radius: 4px; background: #25262b; color: #fff; }
+        .zzzp-tag-search-results { max-height: 50vh; overflow-y: auto; }
+        .zzzp-tag-search-results a { display: block; padding: 8px 10px; color: #fff; text-decoration: none; }
+        .zzzp-tag-search-results a:hover, .zzzp-tag-search-results a:focus { background: #373a40; }
+        .zzzp-alt-tags a[data-activity="tag-click:image"] { color: #fa5252 !important; cursor: pointer; }
         .zzzp-civit-ui .zzzp-overlay { position: fixed; top: 60px; left: 0; width: 100vw; height: calc(100vh - 60px); background: #101113; z-index: 100; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
         .zzzp-civit-ui .zzzp-nav { position: fixed; top: 60px; left: 0; width: 100%; height: 60px; background: #1a1b1e; border-bottom: 1px solid #373a40; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; z-index: 101; }
         .zzzp-civit-ui .zzzp-nav-group { display: flex; align-items: center; }
@@ -923,6 +1158,7 @@
         .zzzp-civit-ui .zzzp-sort-select { height: 32px; min-width: 128px; padding: 4px 8px; margin-right: 8px; border: 1px solid #373a40; border-radius: 4px; background: #2c2e33; color: #fff; font-size: 12px; appearance: auto; }
         .zzzp-civit-ui .zzzp-stats { color: #aaa; font-size: 11px; font-family: monospace; }
         .zzzp-civit-ui .zzzp-spinner { width: 14px; height: 14px; border: 2px solid #495057; border-top-color: #4dabf7; border-radius: 50%; margin-right: 8px; animation: zzzp-spin 0.7s linear infinite; z-index: 9999; }
+        .zzzp-image-download { position: fixed; left: 20px; bottom: 20px; z-index: 10000; display: flex; align-items: center; padding: 12px 16px; border-radius: 8px; background: #1a1b1e; color: #fff; font: 14px sans-serif; }
         .zzzp-civit-ui .zzzp-top-pager { display: block; width: 100%; min-height: 6rem; margin: 80px auto 12px auto; padding: 0 2.5%; cursor: pointer; }
         .zzzp-civit-ui .zzzp-top-pager.is-disabled { cursor: not-allowed; }
         .zzzp-civit-ui .zzzp-prev-page-top { display: block; width: 100%; min-height: 6rem; margin: 0; }
@@ -937,11 +1173,11 @@
         .zzzp-civit-ui .zzzp-zoom-dialog { border: 0; padding: 0; width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; background: transparent; cursor: zoom-out; }
         .zzzp-civit-ui .zzzp-zoom-dialog::backdrop { background: rgba(0,0,0,0.95); }
         .zzzp-civit-ui .zzzp-zoom-image { max-width: 98vw; max-height: 98vh; object-fit: contain; display: block; margin: 1vh auto; cursor: auto; }
-        .zzzp-civit-ui .zzzp-download-dialog { width: min(420px, 90vw); box-sizing: border-box; padding: 24px; border: 1px solid #373a40; border-radius: 8px; background: #1a1b1e; color: #fff; font: 14px/1.5 sans-serif; overflow-wrap: anywhere; }
-        .zzzp-civit-ui .zzzp-download-dialog::backdrop { background: rgba(0,0,0,0.75); }
-        .zzzp-civit-ui .zzzp-download-dialog p { margin: 0 0 20px; }
-        .zzzp-civit-ui .zzzp-download-dialog form { display: flex; justify-content: flex-end; gap: 8px; }
-        .zzzp-civit-ui .zzzp-download-dialog .zzzp-btn { margin: 0; }
+        .zzzp-download-dialog { width: min(420px, 90vw); box-sizing: border-box; padding: 24px; border: 1px solid #373a40; border-radius: 8px; background: #1a1b1e; color: #fff; font: 14px/1.5 sans-serif; overflow-wrap: anywhere; }
+        .zzzp-download-dialog::backdrop { background: rgba(0,0,0,0.75); }
+        .zzzp-download-dialog p { margin: 0 0 20px; }
+        .zzzp-download-dialog form { display: flex; justify-content: flex-end; gap: 8px; }
+        .zzzp-download-dialog .zzzp-btn { margin: 0; padding: 6px 12px; background: #2c2e33; color: #fff; border: 1px solid #373a40; border-radius: 4px; cursor: pointer; }
         .zzzp-toast { position: fixed; bottom: 20px; left: 20px; padding: 10px 20px; background: #228be6; color: #fff; border-radius: 5px; z-index: 1000; font-size: 12px; }
         .zzzp-civit-ui .m-card { position: absolute; transition: transform 0.3s ease-out; border-radius: 8px; overflow: hidden; border: 3px solid transparent; background: #25262b; }
         .zzzp-civit-ui .m-card-inner { position: relative; width: 100%; aspect-ratio: 1 / 1; background: #1a1b1e; }
