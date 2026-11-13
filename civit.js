@@ -1,13 +1,15 @@
 // ==UserScript==
-// @name         Civitai Masonry Feed - Ultra Edition v4.17
+// @name         Civitai Masonry Feed - Ultra Edition v4.26
 // @namespace    http://tampermonkey.net/
-// @version      4.17
+// @version      4.26
 // @description  Restored Cursor Persistence + Scoped UI + Persistent Filter
 // @author       Assistant
 // @match        https://civitai.com/*
 // @match        https://civitai.red/*
 // @match        https://civitai.green/*
-// @grant        none
+// @grant        GM_listValues
+// @grant        GM_getValue
+// @grant        GM_setValue
 // ==/UserScript==
 
 (function () {
@@ -51,12 +53,22 @@
     let timelineKey = null;
 
     class Spinner {
+        /**
+         * @param {*} options
+         * @returns {function Object() {
+    [native code]
+}}
+         */
         constructor({ el, onMessage } = {}) {
             this.el = el;
             this.onMessage = onMessage;
             this.pending = 0;
         }
 
+        /**
+         * @param {*} options
+         * @returns {Promise<*>}
+         */
         async spin(taskOrPromise, { message } = {}) {
             this.pending += 1;
             this.el.classList.remove("zzzp-hidden");
@@ -75,10 +87,16 @@
     }
 
     // --- 1. ROUTE + PERSISTENCE ENGINE ---
+    /**
+     * @returns {object}
+     */
     function getPageContext() {
         const path = window.location.pathname;
         const search = new URLSearchParams(window.location.search);
 
+        /**
+         * @returns {number[]}
+         */
         const parseTagIds = () => {
             const values = [...search.getAll("tag"), ...search.getAll("tags")]
                 .flatMap((v) => String(v).split(","))
@@ -133,11 +151,17 @@
         };
     }
 
+    /**
+     * @returns {string}
+     */
     const getStorageKey = () => {
         const ctx = getPageContext();
         return `zzzp_state_${window.location.pathname}${window.location.search}|${ctx.pageType}`;
     };
 
+    /**
+     * @returns {void}
+     */
     const saveState = () => {
         localStorage.setItem(
             getStorageKey(),
@@ -148,6 +172,9 @@
         );
     };
 
+    /**
+     * @returns {boolean}
+     */
     const loadState = () => {
         const saved = localStorage.getItem(getStorageKey());
         if (saved) {
@@ -161,6 +188,9 @@
 
     // --- 2. TAG & MASONRY ENGINE ---
     let devalueParsePromise = null;
+    /**
+     * @returns {Promise<Function>}
+     */
     const getDevalueParse = () => {
         if (!devalueParsePromise) {
             devalueParsePromise = import("https://esm.sh/devalue").then((mod) => mod.parse);
@@ -171,6 +201,10 @@
     // civitai's tRPC responses come back either as the usual superjson
     // `{ json: ... }` envelope, or (e.g. image.getInfinite) as a devalue-flattened
     // string with backreferences, to dedupe repeated values across large lists.
+    /**
+     * @param {*} node
+     * @returns {Promise<*>}
+     */
     const parseTrpcNode = async (node) => {
         const raw = node?.result?.data;
         if (raw && typeof raw === "object") return raw.json;
@@ -186,7 +220,14 @@
         return undefined;
     };
 
+    /**
+     * @returns {Promise<void>}
+     */
     async function updateHiddenTags() {
+        /**
+         * @param {string} proc
+         * @returns {Promise<*>}
+         */
         const fetchTrpc = async (proc) => {
             const input = encodeURIComponent(JSON.stringify({ json: { authed: true } }));
             const r = await fetch(`/api/trpc/${proc}?input=${input}`, { credentials: "include" });
@@ -220,6 +261,9 @@
         }
     }
 
+    /**
+     * @returns {void}
+     */
     function layoutMasonry() {
         if (!isEnabled || !grid.offsetWidth) return;
         const colCount = Math.max(1, Math.floor(grid.offsetWidth / (CONFIG.columnWidth + CONFIG.gap)));
@@ -283,10 +327,16 @@
     }
     if (!sortOptions.some((x) => x.value === sortOrder)) sortOrder = "Newest";
     sortSelect.value = sortOrder;
+    /**
+     * @returns {void}
+     */
     const updateFilterUI = () => {
         filterToggle.innerText = `FILTER: ${filterActive ? "ON" : "OFF"}`;
         filterToggle.classList.toggle("is-on", filterActive);
     };
+    /**
+     * @returns {void}
+     */
     const updateFollowedUI = () => {
         const ctx = getPageContext();
         if (ctx.pageType !== "images") {
@@ -341,45 +391,66 @@
 
     const topPager = document.createElement("div");
     topPager.className = "zzzp-top-pager";
+    const prevTenPagesTopBtn = document.createElement("button");
+    prevTenPagesTopBtn.className = "zzzp-btn zzzp-prev-page-minus-ten";
+    prevTenPagesTopBtn.innerText = "-10";
+    prevTenPagesTopBtn.title = "Jump back 10 pages";
     const prevPageTopBtn = document.createElement("button");
     prevPageTopBtn.className = "zzzp-btn zzzp-prev-page-top";
     prevPageTopBtn.innerText = "PREV PAGE (Alt+K)";
-    topPager.appendChild(prevPageTopBtn);
+    topPager.append(prevTenPagesTopBtn, prevPageTopBtn);
 
     const PAGE_LIMIT = 100;
 
+    /**
+     * @returns {void}
+     */
     const updatePagingUI = () => {
-        const canLoadNextByCount = Number.isFinite(timelineMaxPage) ? timelineCurrentPage < timelineMaxPage : null;
-        const canLoadNext = canLoadNextByCount === null ? !!currentCursor && !isFetching : canLoadNextByCount && !isFetching;
-        const currentOffset = normalizeOffset(cursorToOffset(activeCursor ?? currentCursor) ?? 0);
+        const canLoadNext = !!currentCursor && !isFetching;
+        const currentOffset = normalizeOffset(cursorToOffset(activeCursor) ?? 0);
         const canLoadPrevByOffset = currentOffset > 0;
         const canLoadPrev = !isFetching && (cursorStack.length > 0 || canLoadPrevByOffset);
         prevPageTopBtn.disabled = !canLoadPrev;
         prevPageTopBtn.classList.toggle("is-disabled", !canLoadPrev);
+        prevTenPagesTopBtn.disabled = isFetching || currentOffset === 0;
         topPager.classList.toggle("is-disabled", !canLoadPrev);
         nextPageBottomBtn.disabled = !canLoadNext;
         nextPageBottomBtn.classList.toggle("is-disabled", !canLoadNext);
         const maxOffset = Number.isFinite(timelineMaxPage) ? normalizeOffset(timelineMaxPage * PAGE_LIMIT) : null;
-        const nextTenOffset = normalizeOffset(currentOffset + PAGE_LIMIT * 10);
-        const canLoadNextTen = !isFetching && currentOffset >= 0 && (maxOffset === null ? !!currentCursor : nextTenOffset <= maxOffset);
+        const canLoadNextTen = !isFetching && (maxOffset === null ? !!currentCursor : currentOffset < maxOffset);
         nextTenPagesBottomBtn.disabled = !canLoadNextTen;
         nextTenPagesBottomBtn.classList.toggle("is-disabled", !canLoadNextTen);
         bottomPager.classList.toggle("is-disabled", !canLoadNext);
     };
 
+    /**
+     * @param {string|null} cursor
+     * @returns {number|null}
+     */
     const cursorToOffset = (cursor) => {
         if (!cursor || typeof cursor !== "string") return null;
         const offset = Number(cursor.split("|")[0]);
         return Number.isFinite(offset) ? offset : null;
     };
 
+    /**
+     * @param {number} offset
+     * @returns {number}
+     */
     const normalizeOffset = (offset) => {
         if (!Number.isFinite(offset) || offset < 0) return 0;
         return Math.floor(offset / PAGE_LIMIT) * PAGE_LIMIT;
     };
 
+    /**
+     * @returns {number[]}
+     */
     const getExcludedTagIds = () => (filterActive ? [...new Set(hiddenTagIds)] : []);
 
+    /**
+     * @param {*} options
+     * @returns {object}
+     */
     const buildImageInput = ({ ctx, cursor = null, sort = sortOrder, limit = PAGE_LIMIT }) => {
         const includeTags = [...new Set(ctx.queryTagIds || [])];
         const excludedTagIds = getExcludedTagIds();
@@ -419,6 +490,10 @@
         return cursor ? input : { ...input, meta: { values: { cursor: ["undefined"] } } };
     };
 
+    /**
+     * @param {*} options
+     * @returns {Promise<*>}
+     */
     const fetchImagePage = async ({ ctx, cursor = null, sort = sortOrder, limit = PAGE_LIMIT }) => {
         const trpcInput = buildImageInput({ ctx, cursor, sort, limit });
         const r = await fetch(`/api/trpc/image.getInfinite?input=${encodeURIComponent(JSON.stringify(trpcInput))}`, { credentials: "include" });
@@ -427,6 +502,10 @@
         return (await parseTrpcNode(node)) || null;
     };
 
+    /**
+     * @param {*} ctx
+     * @returns {Promise<number|null>}
+     */
     const fetchUserImageCount = async (ctx) => {
         const username = ctx?.input?.username;
         if (!username) return null;
@@ -439,6 +518,10 @@
         return Number.isFinite(count) ? count : null;
     };
 
+    /**
+     * @param {*} ctx
+     * @returns {string}
+     */
     const getTimelineStorageKey = (ctx) => {
         const excluded = getExcludedTagIds().join(",");
         const includeTags = (ctx.queryTagIds || []).join(",");
@@ -446,6 +529,9 @@
         return `zzzp_timeline_${ctx.pageType}|${window.location.pathname}${window.location.search}|f:${filterActive ? 1 : 0}|fo:${followed}|tags:${includeTags}|mv:${ctx.modelVersionId || ""}|ex:${excluded}`;
     };
 
+    /**
+     * @returns {void}
+     */
     const setTimelineLabel = () => {
         if (!Number.isFinite(timelineTotalCount) || !Number.isFinite(timelineMaxPage)) {
             timelineLabel.textContent = "Timeline: --";
@@ -454,12 +540,20 @@
         timelineLabel.textContent = `Timeline: page ${timelineCurrentPage + 1}/${timelineMaxPage + 1} (${timelineTotalCount.toLocaleString()} images)`;
     };
 
+    /**
+     * @param {*} value
+     * @returns {number}
+     */
     const sliderValueToPage = (value) => {
         const raw = Number(value);
         if (!Number.isFinite(raw)) return 0;
         return Math.max(0, Math.min(Number.isFinite(timelineMaxPage) ? timelineMaxPage : 0, Math.floor(raw)));
     };
 
+    /**
+     * @param {*} ctx
+     * @returns {Promise<void>}
+     */
     const ensureTimelineBounds = async (ctx) => {
         if (ctx.pageType !== "user-images") {
             timelineSlider.disabled = true;
@@ -480,7 +574,7 @@
         timelineKey = key;
         timelineTotalCount = null;
         timelineMaxPage = null;
-        timelineCurrentPage = Math.floor(normalizeOffset(cursorToOffset(currentCursor) ?? 0) / PAGE_LIMIT);
+        timelineCurrentPage = Math.floor(normalizeOffset(cursorToOffset(activeCursor) ?? 0) / PAGE_LIMIT);
         setTimelineLabel();
 
         try {
@@ -517,8 +611,12 @@
         } catch (_) {}
     };
 
+    /**
+     * @param {*} result
+     * @returns {void}
+     */
     const updateTimelineFromPage = (result) => {
-        const offset = normalizeOffset(cursorToOffset(activeCursor ?? currentCursor) ?? 0);
+        const offset = normalizeOffset(cursorToOffset(activeCursor) ?? 0);
         timelineCurrentPage = Math.floor(offset / PAGE_LIMIT);
         if (Number.isFinite(timelineMaxPage)) {
             timelineSlider.value = String(Math.max(0, Math.min(timelineMaxPage, timelineCurrentPage)));
@@ -526,12 +624,16 @@
         setTimelineLabel();
     };
 
+    /**
+     * @param {number} targetPage
+     * @returns {Promise<void>}
+     */
     const jumpToPage = async (targetPage) => {
         if (!Number.isFinite(targetPage) || isFetching) return;
         const page = Math.max(0, Number.isFinite(timelineMaxPage) ? Math.min(timelineMaxPage, targetPage) : targetPage);
         const offset = normalizeOffset(page * PAGE_LIMIT);
         const targetCursor = offset === 0 ? null : `${offset}|0`;
-        const previousCursor = activeCursor ?? currentCursor;
+        const previousCursor = activeCursor;
         if (previousCursor === targetCursor) return;
         cursorStack.push(previousCursor);
         currentCursor = targetCursor;
@@ -539,28 +641,27 @@
         await fetchImages(false);
     };
 
+    /**
+     * @returns {void}
+     */
     const goToNextPage = () => {
         if (!currentCursor || isFetching) return;
         cursorStack.push(activeCursor);
         fetchImages();
     };
 
+    /**
+     * @returns {void}
+     */
     const goToNextTenPages = () => {
         if (isFetching) return;
-        const currentOffset = normalizeOffset(cursorToOffset(activeCursor ?? currentCursor) ?? 0);
-        const targetOffsetRaw = normalizeOffset(currentOffset + PAGE_LIMIT * 10);
-        const targetOffset = Number.isFinite(timelineMaxPage)
-            ? Math.min(targetOffsetRaw, normalizeOffset(timelineMaxPage * PAGE_LIMIT))
-            : targetOffsetRaw;
-        if (targetOffset <= currentOffset) return;
-
-        const previousCursor = activeCursor ?? currentCursor;
-        cursorStack.push(previousCursor);
-        currentCursor = targetOffset === 0 ? null : `${targetOffset}|0`;
-        activeCursor = null;
-        fetchImages(false);
+        const currentOffset = normalizeOffset(cursorToOffset(activeCursor) ?? 0);
+        jumpToPage(currentOffset / PAGE_LIMIT + 10);
     };
 
+    /**
+     * @returns {void}
+     */
     const goToPrevPage = () => {
         if (isFetching) return;
         if (cursorStack.length > 0) {
@@ -569,7 +670,7 @@
             return;
         }
 
-        const currentOffset = normalizeOffset(cursorToOffset(activeCursor ?? currentCursor) ?? 0);
+        const currentOffset = normalizeOffset(cursorToOffset(activeCursor) ?? 0);
         if (currentOffset <= 0) return;
         const prevOffset = normalizeOffset(currentOffset - PAGE_LIMIT);
         currentCursor = prevOffset === 0 ? null : `${prevOffset}|0`;
@@ -595,6 +696,10 @@
     const imageDownloadSpinner = new Spinner({ el: imageDownloadIndicator });
 
     // --- 4. DATA HANDLING ---
+    /**
+     * @param {boolean} reset
+     * @returns {Promise<void>}
+     */
     const fetchImages = async (reset = false) => {
         if (isFetching) return;
         const ctx = getPageContext();
@@ -642,7 +747,7 @@
                         });
                         currentCursor = result.nextCursor;
                         saveState();
-                        stats.innerText = `${ctx.pageType.toUpperCase()} | PAGE: ${cursorStack.length + 1} (${items.length} items)`;
+                        stats.innerText = `${ctx.pageType.toUpperCase()} | PAGE: ${Math.floor(normalizeOffset(cursorToOffset(activeCursor) ?? 0) / PAGE_LIMIT) + 1} (${items.length} items)`;
                         overlay.scrollTo({ top: 0, behavior: "auto" });
                         layoutMasonry();
                         updatePagingUI();
@@ -660,6 +765,10 @@
     };
 
     // --- 5. UTILS & DOWNLOAD ---
+    /**
+     * @param {string} t
+     * @returns {void}
+     */
     const toast = (t) => {
         const el = document.createElement("div");
         el.textContent = t;
@@ -670,49 +779,199 @@
 
     const tagSearchDialog = document.createElement("dialog");
     tagSearchDialog.className = "zzzp-civit-ui zzzp-tag-search";
-    tagSearchDialog.setAttribute("aria-label", "Search tags");
+    tagSearchDialog.setAttribute("aria-label", "Search saved tags and models");
     const tagSearchInput = document.createElement("input");
     tagSearchInput.type = "search";
-    tagSearchInput.placeholder = "Search tags";
-    tagSearchInput.setAttribute("aria-label", "Search tags");
+    tagSearchInput.placeholder = "Search saved tags and models";
+    tagSearchInput.setAttribute("aria-label", "Search saved tags and models");
     const tagSearchResults = document.createElement("div");
     tagSearchResults.className = "zzzp-tag-search-results";
     tagSearchDialog.append(tagSearchInput, tagSearchResults);
     document.body.append(tagSearchDialog);
-    let tagSearchTimer;
-    let tagSearchSequence = 0;
-    tagSearchInput.addEventListener("input", () => {
-        clearTimeout(tagSearchTimer);
-        const sequence = ++tagSearchSequence;
-        const query = tagSearchInput.value.trim();
-        tagSearchResults.replaceChildren();
-        if (!query) return;
-        tagSearchTimer = setTimeout(async () => {
-            try {
-                const input = encodeURIComponent(JSON.stringify({ json: { query, limit: 20 } }));
-                const response = await fetch(`/api/trpc/tag.getAll?input=${input}`, { credentials: "include" });
-                if (!response.ok) throw new Error(`Tag search failed: ${response.status}`);
-                const tags = (await response.json())?.result?.data?.json?.items || [];
-                if (sequence !== tagSearchSequence || !tagSearchDialog.open) return;
-                tagSearchResults.replaceChildren(...tags.map((tag) => {
-                    const link = document.createElement("a");
-                    const url = new URL(location.href);
-                    if (/^\/images\/\d+/.test(url.pathname)) url.pathname = "/images";
-                    url.searchParams.delete("tag");
-                    url.searchParams.set("tags", tag.id);
-                    url.searchParams.delete("cursor");
-                    url.searchParams.delete("page");
-                    url.hash = "";
-                    link.href = url.href;
-                    link.textContent = tag.name;
-                    return link;
-                }));
-            } catch (error) {
-                if (sequence === tagSearchSequence) tagSearchResults.textContent = "Could not search tags";
-                console.error(error);
-            }
-        }, 200);
+    tagSearchDialog.addEventListener("click", (e) => {
+        const rect = tagSearchDialog.getBoundingClientRect();
+        if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+            tagSearchDialog.close();
+        }
     });
+    /**
+     * @returns {object}
+     */
+    const getSavedSearchItems = () => {
+        const tags = {};
+        const models = {};
+        /**
+         * @param {string} key
+         * @param {*} value
+         * @returns {void}
+         */
+        const addStoredValue = (key, value) => {
+            if (typeof value === "string") {
+                try {
+                    value = JSON.parse(value);
+                } catch (_) {
+                    return;
+                }
+            }
+            if (!value || typeof value !== "object") return;
+            const knownTags = key === "knownTags" ? value : value.knownTags;
+            if (knownTags && typeof knownTags === "object" && !Array.isArray(knownTags)) Object.assign(tags, knownTags);
+            const knownModels = key === "knownModels" ? value : value.knownModels;
+            if (knownModels && typeof knownModels === "object") Object.assign(models, knownModels);
+        };
+        for (const key of GM_listValues()) addStoredValue(key, GM_getValue(key));
+        for (const key of Object.keys(localStorage)) {
+            if (key === "knownTags" || key === "knownModels") addStoredValue(key, localStorage.getItem(key));
+        }
+        return { tags, models };
+    };
+    /**
+     * @param {string} key
+     * @param {unknown} value
+     * @returns {string}
+     */
+    const modelVersionKey = (key, value) => String(
+        value && typeof value === "object" ? (value.modelVersionId ?? value.versionId ?? value.id ?? key) : key,
+    );
+
+    /**
+     * Remove matching entries from every storage shape read by getSavedSearchItems.
+     * @param {string} versionId
+     * @returns {void}
+     */
+    const removeSavedModel = (versionId) => {
+        /**
+         * @param {string} key
+         * @param {unknown} raw
+         * @param {(value: any) => void} save
+         * @returns {void}
+         */
+        const removeFrom = (key, raw, save) => {
+            const wasString = typeof raw === "string";
+            let value = raw;
+            if (wasString) {
+                try { value = JSON.parse(raw); } catch (_) { return; }
+            }
+            if (!value || typeof value !== "object") return;
+            const models = key === "knownModels" ? value : value.knownModels;
+            if (!models || typeof models !== "object") return;
+            let changed = false;
+            for (const [entryKey, entry] of Object.entries(models)) {
+                if (modelVersionKey(entryKey, entry) === versionId) {
+                    delete models[entryKey];
+                    changed = true;
+                }
+            }
+            if (changed) save(wasString ? JSON.stringify(value) : value);
+        };
+        for (const key of GM_listValues()) removeFrom(key, GM_getValue(key), (value) => GM_setValue(key, value));
+        for (const key of ["knownModels"]) {
+            removeFrom(key, localStorage.getItem(key), (value) => localStorage.setItem(key, value));
+        }
+    };
+
+    /** @returns {void} */
+    const ensureModelFavoriteButton = () => {
+        const ctx = getPageContext();
+        const versionId = String(ctx.modelVersionId || "");
+        const title = ctx.pageType === "model" && /^\d+$/.test(versionId) ? document.querySelector("h1") : null;
+        let btn = document.getElementById("zzzp-model-favorite");
+        if (!title) {
+            btn?.remove();
+            return;
+        }
+        if (!btn) {
+            btn = document.createElement("button");
+            btn.id = "zzzp-model-favorite";
+            btn.type = "button";
+            btn.addEventListener("click", () => {
+                const current = getPageContext();
+                const id = String(current.modelVersionId || "");
+                const heading = document.querySelector("h1");
+                if (current.pageType !== "model" || !/^\d+$/.test(id) || !heading) return;
+                const saved = Object.entries(getSavedSearchItems().models).some(([key, value]) => modelVersionKey(key, value) === id);
+                if (saved) removeSavedModel(id);
+                else {
+                    let models = GM_getValue("knownModels", {});
+                    if (typeof models === "string") {
+                        try { models = JSON.parse(models); } catch (_) { models = {}; }
+                    }
+                    if (!models || typeof models !== "object" || Array.isArray(models)) models = {};
+                    models[id] = heading.textContent.trim();
+                    GM_setValue("knownModels", models);
+                }
+                ensureModelFavoriteButton();
+            });
+        }
+        if (title.nextElementSibling !== btn) title.after(btn);
+        const saved = Object.entries(getSavedSearchItems().models).some(([key, value]) => modelVersionKey(key, value) === versionId);
+        btn.textContent = saved ? "★ Favorited" : "☆ Favorite";
+        btn.title = saved ? "Remove this version from saved models" : "Add this version to saved models";
+        btn.setAttribute("aria-pressed", String(saved));
+    };
+    /**
+     * @returns {void}
+     */
+    const renderSavedTags = () => {
+        const query = tagSearchInput.value.trim().toLocaleLowerCase();
+        const saved = getSavedSearchItems();
+        const tags = Object.entries(saved.tags)
+            .filter(([id, name]) => /^\d+$/.test(id) && typeof name === "string" && name.toLocaleLowerCase().includes(query))
+            .sort((a, b) => a[1].localeCompare(b[1]));
+        const tagLinks = tags.map(([id, name]) => {
+                const link = document.createElement("a");
+                const url = new URL(location.href);
+                if (/^\/images\/\d+/.test(url.pathname)) url.pathname = "/images";
+                url.searchParams.delete("tag");
+                url.searchParams.set("tags", id);
+                url.searchParams.delete("cursor");
+                url.searchParams.delete("page");
+                url.hash = name;
+                link.href = url.href;
+                link.textContent = name;
+                return link;
+            });
+        const modelLinks = Object.entries(saved.models).flatMap(([key, value]) => {
+            const model = typeof value === "string" ? { id: key, name: value } : value;
+            if (!model || typeof model !== "object") return [];
+            const versionId = model.modelVersionId ?? model.versionId ?? model.id ?? key;
+            const name = model.name ?? model.title;
+            if (!/^\d+$/.test(String(versionId)) || typeof name !== "string" || !name.toLocaleLowerCase().includes(query)) return [];
+            const url = new URL(location.href);
+            url.pathname = "/images";
+            url.searchParams.set("modelVersionId", versionId);
+            url.searchParams.delete("cursor");
+            url.searchParams.delete("page");
+            const link = document.createElement("a");
+            link.href = url.href;
+            link.textContent = name;
+            return [link];
+        });
+        modelLinks.sort((a, b) => a.textContent.localeCompare(b.textContent));
+        /**
+         * @param {string} title
+         * @param {HTMLAnchorElement[]} links
+         * @returns {HTMLElement}
+         */
+        const makeSection = (title, links) => {
+            const section = document.createElement("section");
+            const heading = document.createElement("h2");
+            heading.textContent = title;
+            const pills = document.createElement("div");
+            pills.className = "zzzp-search-pills";
+            if (links.length) {
+                pills.append(...links);
+            } else {
+                const empty = document.createElement("p");
+                empty.textContent = query ? "No matches" : `No saved ${title.toLowerCase()}`;
+                pills.append(empty);
+            }
+            section.append(heading, pills);
+            return section;
+        };
+        tagSearchResults.replaceChildren(makeSection("Tags", tagLinks), makeSection("Models", modelLinks));
+    };
+    tagSearchInput.addEventListener("input", renderSavedTags);
     tagSearchInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && tagSearchResults.querySelector("a")) {
             e.preventDefault();
@@ -723,6 +982,11 @@
         }
     });
 
+    /**
+     * @param {number} size
+     * @param {string} filename
+     * @returns {Promise<boolean>}
+     */
     const confirmLargeDownload = (size, filename) =>
         new Promise((resolve) => {
             const dialog = document.createElement("dialog");
@@ -755,6 +1019,10 @@
             dialog.showModal();
         });
 
+    /**
+     * @param {HTMLElement} cardOverride
+     * @returns {Promise<void>}
+     */
     const triggerDownload = async (cardOverride) => {
         const card = cardOverride || (isEnabled ? getActiveCard() : getImageViewCard());
         if (!card) return;
@@ -798,6 +1066,9 @@
         });
     };
 
+    /**
+     * @returns {HTMLElement|null}
+     */
     const getImageViewCard = () => {
         const id = location.pathname.match(/^\/images\/(\d+)/)?.[1];
         if (!id) return null;
@@ -811,6 +1082,10 @@
                     rect.width > 150 && rect.height > 150 && rect.left < innerWidth && rect.right > 0 && rect.top < innerHeight && rect.bottom > 0,
             )
             .sort((a, b) => {
+                /**
+                 * @param {DOMRect} rect
+                 * @returns {number}
+                 */
                 const visibleArea = (rect) =>
                     Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0)) *
                     Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0));
@@ -824,8 +1099,11 @@
         return { dataset: { id, hash, user, date } };
     };
 
+    /**
+     * @returns {HTMLElement|null}
+     */
     const getHoveredFeedCard = () => {
-        const item = document.querySelector('[data-masonry-item]:hover');
+        const item = document.querySelector("[data-masonry-item]:hover");
         const link = item?.querySelector('a[href^="/images/"]');
         const id = link?.getAttribute("href")?.match(/^\/images\/(\d+)/)?.[1];
         const img = link?.querySelector('img[src*="image.civitai.com/"]');
@@ -839,6 +1117,9 @@
 
     let altTapPending = false;
     const originalTagLinks = new WeakMap();
+    /**
+     * @returns {void}
+     */
     const updateTagLinks = () => {
         const active = document.documentElement.classList.contains("zzzp-alt-tags") && /^\/images\/\d+/.test(location.pathname);
         for (const tag of document.querySelectorAll('a[data-activity="tag-click:image"]')) {
@@ -886,16 +1167,29 @@
         true,
     );
 
+    /**
+     * @param {string} hash
+     * @param {string} id
+     * @param {string} format
+     * @returns {string}
+     */
     const getOptimizedFullResUrl = (hash, id, format = CONFIG.zoomFormat) => {
         const ext = format === "webp" ? "webp" : "jpeg";
         return `https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/${hash}/format=${format},quality=90,optimized=true/${id}.${ext}`;
     };
 
+    /**
+     * @returns {void}
+     */
     const closeZoom = () => {
         if (!zoomDialog.open) return;
         zoomDialog.close();
     };
 
+    /**
+     * @param {boolean} enabled
+     * @returns {void}
+     */
     const setOverlayEnabled = (enabled) => {
         isEnabled = !!enabled;
         wrapper.classList.toggle("zzzp-hidden", !isEnabled);
@@ -909,6 +1203,9 @@
         }
     };
 
+    /**
+     * @returns {void}
+     */
     const ensureHeaderToggleButton = () => {
         const logoEl = [...document.querySelectorAll('[class*="Logo"], header a[href="/"], [role="banner"] a[href="/"]')].find(
             (el) => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0,
@@ -932,6 +1229,9 @@
         btn.classList.toggle("zzzp-header-toggle-floating", parent === document.body);
     };
 
+    /**
+     * @returns {HTMLElement|null}
+     */
     const getActiveCard = () => {
         const hovered = grid.querySelector(".m-card:hover");
         if (hovered) return hovered;
@@ -939,6 +1239,9 @@
         return null;
     };
 
+    /**
+     * @returns {void}
+     */
     const openActiveCardUserPage = () => {
         const card = getActiveCard();
         if (!card) return;
@@ -999,9 +1302,13 @@
         fetchImages(true);
     };
 
-    prevPageTopBtn.onclick = goToPrevPage;
-    topPager.onclick = goToPrevPage;
-    nextPageBottomBtn.onclick = goToNextPage;
+    prevTenPagesTopBtn.onclick = (e) => {
+        e.stopPropagation();
+        jumpToPage(Math.floor(normalizeOffset(cursorToOffset(activeCursor) ?? 0) / PAGE_LIMIT) - 10);
+    };
+    topPager.onclick = (e) => {
+        if (!e.target.closest(".zzzp-prev-page-minus-ten")) goToPrevPage();
+    };
     nextTenPagesBottomBtn.onclick = (e) => {
         e.stopPropagation();
         goToNextTenPages();
@@ -1013,8 +1320,10 @@
     };
 
     ensureHeaderToggleButton();
+    ensureModelFavoriteButton();
     window.__zzzpHeaderInterval = setInterval(() => {
         ensureHeaderToggleButton();
+        ensureModelFavoriteButton();
     }, 2000);
 
     window.addEventListener(
@@ -1032,9 +1341,11 @@
             if (document.querySelector(".zzzp-download-dialog[open]")) return;
             if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
             if (tagSearchDialog.open) return;
-            if (e.key === "/" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+            if (e.code === "Slash" && e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
+                e.stopImmediatePropagation();
                 tagSearchDialog.showModal();
+                renderSavedTags();
                 tagSearchInput.focus();
                 return;
             }
@@ -1137,12 +1448,17 @@
     style.id = "zzzp-civit-style";
     style.innerHTML = `
         .zzzp-hidden { display: none !important; }
+        #zzzp-model-favorite { border: 1px solid #777; border-radius: 6px; padding: 4px 9px; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; font-size: 13px; }
+        #zzzp-model-favorite[aria-pressed="true"] { color: #ffd166; border-color: #ffd166; }
         .zzzp-tag-search { width: min(440px, 90vw); padding: 16px; border: 1px solid #373a40; border-radius: 8px; background: #1a1b1e; color: #fff; }
         .zzzp-tag-search::backdrop { background: rgba(0,0,0,0.7); }
         .zzzp-tag-search input { box-sizing: border-box; width: 100%; padding: 10px; border: 1px solid #495057; border-radius: 4px; background: #25262b; color: #fff; }
         .zzzp-tag-search-results { max-height: 50vh; overflow-y: auto; }
-        .zzzp-tag-search-results a { display: block; padding: 8px 10px; color: #fff; text-decoration: none; }
-        .zzzp-tag-search-results a:hover, .zzzp-tag-search-results a:focus { background: #373a40; }
+        .zzzp-tag-search-results h2 { margin: 16px 0 8px; font: 600 13px sans-serif; color: #c1c2c5; }
+        .zzzp-search-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+        .zzzp-search-pills p { margin: 0; color: #909296; font: 13px sans-serif; }
+        .zzzp-search-pills a { max-width: 100%; padding: 6px 10px; border: 1px solid #495057; border-radius: 999px; background: #25262b; color: #fff; font: 13px/1.3 sans-serif; overflow-wrap: anywhere; text-decoration: none; }
+        .zzzp-search-pills a:hover, .zzzp-search-pills a:focus { background: #373a40; }
         .zzzp-alt-tags a[data-activity="tag-click:image"] { color: #fa5252 !important; cursor: pointer; }
         .zzzp-civit-ui .zzzp-overlay { position: fixed; top: 60px; left: 0; width: 100vw; height: calc(100vh - 60px); background: #101113; z-index: 100; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
         .zzzp-civit-ui .zzzp-nav { position: fixed; top: 60px; left: 0; width: 100%; height: 60px; background: #1a1b1e; border-bottom: 1px solid #373a40; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; z-index: 101; }
@@ -1159,9 +1475,10 @@
         .zzzp-civit-ui .zzzp-stats { color: #aaa; font-size: 11px; font-family: monospace; }
         .zzzp-civit-ui .zzzp-spinner { width: 14px; height: 14px; border: 2px solid #495057; border-top-color: #4dabf7; border-radius: 50%; margin-right: 8px; animation: zzzp-spin 0.7s linear infinite; z-index: 9999; }
         .zzzp-image-download { position: fixed; left: 20px; bottom: 20px; z-index: 10000; display: flex; align-items: center; padding: 12px 16px; border-radius: 8px; background: #1a1b1e; color: #fff; font: 14px sans-serif; }
-        .zzzp-civit-ui .zzzp-top-pager { display: block; width: 100%; min-height: 6rem; margin: 80px auto 12px auto; padding: 0 2.5%; cursor: pointer; }
+        .zzzp-civit-ui .zzzp-top-pager { display: flex; gap: 10px; width: 100%; min-height: 6rem; margin: 80px auto 12px auto; padding: 0 2.5%; cursor: pointer; }
         .zzzp-civit-ui .zzzp-top-pager.is-disabled { cursor: not-allowed; }
         .zzzp-civit-ui .zzzp-prev-page-top { display: block; width: 100%; min-height: 6rem; margin: 0; }
+        .zzzp-civit-ui .zzzp-prev-page-minus-ten { flex: 0 0 88px; min-height: 6rem; margin: 0; font-size: 13px; }
         .zzzp-civit-ui .zzzp-prev-page-top.is-disabled { opacity: 0.5; cursor: not-allowed; }
         .zzzp-civit-ui .zzzp-grid { position: relative; width: 95%; max-width: 2400px; margin: 0 auto 20px auto; min-height: 100vh; }
         .zzzp-civit-ui .zzzp-bottom-pager { display: flex; align-items: stretch; gap: 10px; width: 100%; min-height: 6rem; margin: 0 auto 40px auto; padding: 0 2.5%; cursor: pointer; }
