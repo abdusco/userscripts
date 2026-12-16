@@ -1,0 +1,3183 @@
+// ==UserScript==
+// @name         Gemini Photoshoot Studio
+// @namespace    https://gemini.google.com/
+// @version      1.0.2
+// @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
+// @author       Abdus
+// @match        https://gemini.google.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_download
+// @grant        GM_registerMenuCommand
+// @run-at       document-idle
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  // Prevent double-injection when live-testing or reloading
+  if (window.__GPS_CLEANUP__) {
+    try { window.__GPS_CLEANUP__(); } catch (_) {}
+  }
+
+  const STORAGE_KEY = 'gemini_photoshoot_studio_v1';
+
+  const DEFAULT_MAIN_PROMPT =
+    'Generate a photo set out of the 1st reference image. Others are for visual and anatomical reference. ' +
+    'Make a {grid} grid of tiles in {aspect} aspect ratio. Include various asymmetric, dynamic poses and expressions. ' +
+    'Use different framings, closeup and medium shots in the same attire and setting.';
+
+  const DEFAULT_TILE_TEXT_PROMPT =
+    'Generate tile {tile} as a separate image. Same framing, same zoom.';
+
+  const DEFAULT_TILE_CROP_PROMPT =
+    'Generate this cropped tile as a single high-resolution standalone photograph. ' +
+    'Same framing, same zoom, preserving exact subject, outfit, pose, and lighting.';
+
+  const DEFAULT_REGEN_PROMPT =
+    'Regenerate the {grid} grid with fresh, varied poses and expressions.';
+
+  const DEFAULT_PRESETS = [
+    {
+      id: 'default-3x3',
+      name: '3×3 Editorial Set (Default)',
+      rows: 3,
+      cols: 3,
+      aspect: '3:4',
+      mainPrompt: DEFAULT_MAIN_PROMPT,
+      tileTextPrompt: DEFAULT_TILE_TEXT_PROMPT,
+      tileCropPrompt: DEFAULT_TILE_CROP_PROMPT,
+    },
+    {
+      id: 'portrait-2x2',
+      name: '2×2 High-Detail Portraits',
+      rows: 2,
+      cols: 2,
+      aspect: '3:4',
+      mainPrompt:
+        'Generate a photo set out of the 1st reference image. Others are for visual and anatomical reference. ' +
+        'Make a {grid} grid of tiles in {aspect} aspect ratio with clean thin borders. ' +
+        'Showcase 4 distinct flattering poses, natural candid expressions, and varied medium to close-up framings in the exact same outfit and environment.',
+      tileTextPrompt: DEFAULT_TILE_TEXT_PROMPT,
+      tileCropPrompt: DEFAULT_TILE_CROP_PROMPT,
+    },
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Storage abstraction (GM_* with localStorage fallback)
+  // ---------------------------------------------------------------------------
+  function loadState() {
+    try {
+      const raw =
+        typeof GM_getValue === 'function'
+          ? GM_getValue(STORAGE_KEY, null)
+          : localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return mergeDefaultState(parsed);
+      }
+    } catch (_) {}
+    return mergeDefaultState({});
+  }
+
+  function mergeDefaultState(s) {
+    return {
+      rows: Number(s.rows) || 3,
+      cols: Number(s.cols) || 3,
+      aspect: s.aspect || '3:4',
+      cropTrimPct: typeof s.cropTrimPct === 'number' ? s.cropTrimPct : 1.5,
+      upscaleMode: s.upscaleMode === 'crop' ? 'crop' : 'text',
+      cooldownMs: typeof s.cooldownMs === 'number' ? s.cooldownMs : 1500,
+      mainPrompt: typeof s.mainPrompt === 'string' ? s.mainPrompt : DEFAULT_MAIN_PROMPT,
+      tileTextPrompt: typeof s.tileTextPrompt === 'string' ? s.tileTextPrompt : DEFAULT_TILE_TEXT_PROMPT,
+      tileCropPrompt: typeof s.tileCropPrompt === 'string' ? s.tileCropPrompt : DEFAULT_TILE_CROP_PROMPT,
+      regenPrompt: typeof s.regenPrompt === 'string' ? s.regenPrompt : DEFAULT_REGEN_PROMPT,
+      presets: Array.isArray(s.presets) && s.presets.length ? s.presets : DEFAULT_PRESETS.slice(),
+      activePresetId: s.activePresetId || DEFAULT_PRESETS[0].id,
+      activeTab: ['shoot', 'tiles', 'export'].includes(s.activeTab) ? s.activeTab : 'shoot',
+      widePanel: !!s.widePanel,
+    };
+  }
+
+  function saveState(state) {
+    try {
+      const serialized = JSON.stringify(state);
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(STORAGE_KEY, serialized);
+      } else {
+        localStorage.setItem(STORAGE_KEY, serialized);
+      }
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // Trusted-Types-safe DOM helpers (ZERO innerHTML!)
+  // ---------------------------------------------------------------------------
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+        else if (k === 'dataset' && typeof v === 'object') Object.assign(el.dataset, v);
+        else if (k.startsWith('on') && typeof v === 'function') {
+          el.addEventListener(k.slice(2).toLowerCase(), v);
+        } else if (k in el && k !== 'list' && k !== 'type' && k !== 'role') {
+          el[k] = v;
+        } else {
+          el.setAttribute(k, v === true ? '' : String(v));
+        }
+      }
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      if (child instanceof Node) el.appendChild(child);
+      else el.appendChild(document.createTextNode(String(child)));
+    }
+    return el;
+  }
+
+  function svgIcon(paths, size = 16) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const d of Array.isArray(paths) ? paths : [paths]) {
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  const ICONS = {
+    sparkle: () => svgIcon(['M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z'], 15),
+    grid: () => svgIcon(['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M14 14h7v7h-7z', 'M3 14h7v7H3z'], 15),
+    download: () => svgIcon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'], 15),
+    upload: () => svgIcon(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M17 8l-5-5-5 5', 'M12 3v12'], 15),
+    send: () => svgIcon(['M22 2L11 13', 'M22 2l-7 20-4-9-9-4 20-7z'], 14),
+    close: () => svgIcon(['M18 6L6 18', 'M6 6l12 12'], 15),
+    refresh: () => svgIcon(['M23 4v6h-6', 'M1 20v-6h6', 'M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15'], 14),
+    expand: () => svgIcon(['M15 3h6v6', 'M9 21H3v-6', 'M21 3l-7 7', 'M3 21l7-7'], 14),
+    play: () => svgIcon(['M5 3l14 9-14 9V3z'], 14),
+    pause: () => svgIcon(['M6 4h4v16H6z', 'M14 4h4v16h-4z'], 14),
+    stop: () => svgIcon(['M6 6h12v12H6z'], 14),
+    star: () => svgIcon(['M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z'], 12),
+    trash: () => svgIcon(['M3 6h18', 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6', 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'], 13),
+    save: () => svgIcon(['M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z', 'M17 21v-8H7v8', 'M7 3v5h8'], 13),
+    plus: () => svgIcon(['M12 5v14', 'M5 12h14'], 14),
+  };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function slugify(str) {
+    return (str || 'gemini-photoshoot')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'gemini-photoshoot';
+  }
+
+  function tilePositionLabel(tileNum, rows, cols) {
+    const idx = tileNum - 1;
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+    const vPos =
+      rows === 1 ? '' : r === 0 ? 'top' : r === rows - 1 ? 'bottom' : rows === 3 && r === 1 ? 'middle' : `row ${r + 1}`;
+    const hPos =
+      cols === 1 ? '' : c === 0 ? 'left' : c === cols - 1 ? 'right' : cols === 3 && c === 1 ? 'middle' : `col ${c + 1}`;
+    if (vPos && hPos) {
+      if (vPos === 'middle' && hPos === 'middle') return 'center';
+      if (!vPos.startsWith('row') && !hPos.startsWith('col')) return `${vPos}-${hPos}`;
+      return `${vPos}, ${hPos}`;
+    }
+    return vPos || hPos || `tile ${tileNum}`;
+  }
+
+  function renderMainTemplate(template, rows, cols, aspect) {
+    return String(template || '')
+      .replace(/\{grid\}/gi, `${rows}x${cols}`)
+      .replace(/\{rows\}/gi, String(rows))
+      .replace(/\{cols\}/gi, String(cols))
+      .replace(/\{count\}/gi, String(rows * cols))
+      .replace(/\{aspect\}/gi, String(aspect));
+  }
+
+  function renderTileTemplate(template, tileNum, rows, cols) {
+    const r = Math.floor((tileNum - 1) / cols) + 1;
+    const c = ((tileNum - 1) % cols) + 1;
+    const pos = tilePositionLabel(tileNum, rows, cols);
+    return String(template || '')
+      .replace(/\{tile\}/gi, String(tileNum))
+      .replace(/\{row\}/gi, String(r))
+      .replace(/\{col\}/gi, String(c))
+      .replace(/\{pos\}/gi, pos)
+      .replace(/\{grid\}/gi, `${rows}x${cols}`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gemini DOM Interface
+  // ---------------------------------------------------------------------------
+  const GeminiDOM = {
+    getEditor() {
+      return (
+        document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+        document.querySelector('.ql-editor[contenteditable="true"]') ||
+        document.querySelector('[contenteditable="true"][aria-label*="Gemini" i]') ||
+        document.querySelector('[contenteditable="true"][role="textbox"]')
+      );
+    },
+
+    getSendButton() {
+      const candidates = [
+        'button[aria-label="Send message"]',
+        'button[aria-label*="Send message" i]',
+        'button.send-button',
+        'input-area-v2 button[aria-label*="Send" i]',
+      ];
+      for (const sel of candidates) {
+        const btn = document.querySelector(sel);
+        if (btn && btn.offsetParent !== null) return btn;
+      }
+      // Fallback: look for arrow_upward icon button inside input area
+      const inputArea = document.querySelector('input-area-v2, .input-area-container');
+      if (inputArea) {
+        for (const btn of inputArea.querySelectorAll('button')) {
+          if (btn.offsetParent === null) continue;
+          const icon = btn.querySelector('mat-icon');
+          const iconName = icon?.getAttribute('fonticon') || icon?.textContent?.trim();
+          if (iconName === 'arrow_upward' || iconName === 'send') return btn;
+        }
+      }
+      return null;
+    },
+
+    getStopButton() {
+      const selectors = [
+        'button[aria-label*="Stop" i]',
+        'button[mattooltip*="Stop" i]',
+        'button.stop-button',
+      ];
+      for (const sel of selectors) {
+        const btn = document.querySelector(sel);
+        if (btn && btn.offsetParent !== null) return btn;
+      }
+      return null;
+    },
+
+    isGenerating() {
+      if (this.getStopButton()) return true;
+      const lastResp = this.getLastModelResponse();
+      if (lastResp) {
+        const loading = lastResp.querySelector(
+          'generated-image .loader:not(:empty), mat-progress-bar, .response-streaming, processing-state'
+        );
+        if (loading && loading.offsetParent !== null) return true;
+      }
+      return false;
+    },
+
+    getLastModelResponse() {
+      const all = document.querySelectorAll('model-response');
+      return all.length ? all[all.length - 1] : null;
+    },
+
+    getChatTitle() {
+      const title = document.title
+        .replace(/\s*[-–|]\s*Google Gemini\s*$/i, '')
+        .replace(/^Google Gemini$/i, '')
+        .trim();
+      return title || 'gemini-photoshoot';
+    },
+
+    getGeneratedImages() {
+      const results = [];
+      const containers = Array.from(document.querySelectorAll('.conversation-container'));
+
+      if (containers.length) {
+        containers.forEach((container, turnIdx) => {
+          const q = container.querySelector('user-query');
+          const r = container.querySelector('model-response');
+          if (!r) return;
+          const queryText =
+            Array.from(q?.querySelectorAll('.query-text-line, p') || [])
+              .map((el) => el.textContent?.trim())
+              .filter(Boolean)
+              .join(' ') ||
+            q?.textContent?.replace(/^You said\s*/i, '').trim() ||
+            '';
+
+          const imgs = Array.from(r.querySelectorAll('generated-image img.image'));
+          imgs.forEach((img, imgIdx) => {
+            if (!img.src || img.naturalWidth === 0) return;
+            const kind = classifyGeneratedImage(queryText, img.alt || '', turnIdx);
+            results.push({
+              id: `${turnIdx}-${imgIdx}-${img.src.slice(-12)}`,
+              turnIdx: turnIdx + 1,
+              imgIdx,
+              imgEl: img,
+              generatedEl: img.closest('generated-image') || img.closest('single-image'),
+              src: img.src,
+              alt: img.alt || '',
+              naturalWidth: img.naturalWidth,
+              naturalHeight: img.naturalHeight,
+              queryText,
+              isGrid: kind.isGrid,
+              tileNum: kind.tileNum,
+              label: kind.label,
+            });
+          });
+        });
+      } else {
+        // Fallback if container class changes
+        Array.from(document.querySelectorAll('generated-image img.image')).forEach((img, idx) => {
+          if (!img.src || img.naturalWidth === 0) return;
+          const kind = classifyGeneratedImage('', img.alt || '', idx);
+          results.push({
+            id: `img-${idx}-${img.src.slice(-12)}`,
+            turnIdx: idx + 1,
+            imgIdx: 0,
+            imgEl: img,
+            generatedEl: img.closest('generated-image') || img.closest('single-image'),
+            src: img.src,
+            alt: img.alt || '',
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+            queryText: '',
+            isGrid: kind.isGrid,
+            tileNum: kind.tileNum,
+            label: kind.label,
+          });
+        });
+      }
+
+      return results;
+    },
+
+    async setPromptText(text) {
+      const editor = this.getEditor();
+      if (!editor) throw new Error('Could not find Gemini prompt input box.');
+
+      editor.focus();
+      await sleep(40);
+
+      // Select all existing text and replace via execCommand (triggers Angular Quill bindings cleanly)
+      try {
+        document.execCommand('selectAll', false, null);
+        document.execCommand('delete', false, null);
+      } catch (_) {
+        editor.replaceChildren();
+      }
+
+      let inserted = false;
+      try {
+        inserted = document.execCommand('insertText', false, text);
+      } catch (_) {
+        inserted = false;
+      }
+
+      if (!inserted || editor.textContent.trim() !== text.trim()) {
+        editor.replaceChildren();
+        const lines = String(text).split('\n');
+        for (const line of lines) {
+          const p = document.createElement('p');
+          if (line.length) p.textContent = line;
+          else p.appendChild(document.createElement('br'));
+          editor.appendChild(p);
+        }
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      }
+      await sleep(80);
+    },
+
+    async attachFiles(files, onProgress) {
+      if (!files || !files.length) return;
+      const editor = this.getEditor();
+      if (!editor) throw new Error('Could not find Gemini prompt input box.');
+
+      const initialCount = document.querySelectorAll('uploader-file-preview').length;
+
+      // Attach one-by-one in exact order so #1 remains the 1st reference image
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        onProgress?.(`Attaching image ${i + 1}/${files.length} (${file.name})...`);
+        editor.focus();
+        const before = document.querySelectorAll('uploader-file-preview').length;
+
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        editor.dispatchEvent(
+          new ClipboardEvent('paste', {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dt,
+          })
+        );
+
+        await sleep(220);
+
+        // Fallback to hidden <input type="file"> if paste didn't add preview
+        if (document.querySelectorAll('uploader-file-preview').length === before) {
+          const fileInput =
+            document.querySelector('uploader input[type="file"][accept*="image"]') ||
+            document.querySelector('input[type="file"][accept*="image"]') ||
+            document.querySelector('input[type="file"]');
+          if (fileInput) {
+            const dt2 = new DataTransfer();
+            dt2.items.add(file);
+            fileInput.files = dt2.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+            await sleep(300);
+          }
+        }
+      }
+
+      // Wait for all upload spinners to finish
+      const expected = initialCount + files.length;
+      const deadline = Date.now() + 45000;
+      onProgress?.(`Waiting for ${files.length} upload(s) to complete...`);
+      while (Date.now() < deadline) {
+        const previews = document.querySelectorAll('uploader-file-preview');
+        const spinners = document.querySelectorAll(
+          'uploader-file-preview mat-spinner, uploader-file-preview mat-progress-spinner, uploader-file-preview [role="progressbar"]'
+        );
+        if (previews.length >= expected && spinners.length === 0) {
+          await sleep(250);
+          return;
+        }
+        await sleep(250);
+      }
+    },
+
+    async clickSend() {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const btn = this.getSendButton();
+        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+          btn.click();
+          return;
+        }
+        await sleep(120);
+      }
+      throw new Error('Send button did not become enabled.');
+    },
+
+    async sendAndWaitForCompletion({ prompt, files = [], onProgress, shouldAbort }) {
+      const prevRespCount = document.querySelectorAll('model-response').length;
+      const prevSrcs = new Set(
+        Array.from(document.querySelectorAll('generated-image img.image')).map((i) => i.src)
+      );
+
+      if (files.length) {
+        await this.attachFiles(files, onProgress);
+      }
+      if (shouldAbort?.()) return { aborted: true };
+
+      onProgress?.('Filling prompt...');
+      await this.setPromptText(prompt);
+      if (shouldAbort?.()) return { aborted: true };
+
+      onProgress?.('Sending...');
+      await this.clickSend();
+
+      // Phase 1: wait for generation to start (new model-response or stop button)
+      onProgress?.('Waiting for Gemini to start...');
+      const startDeadline = Date.now() + 20000;
+      while (Date.now() < startDeadline) {
+        if (shouldAbort?.()) return { aborted: true };
+        const curCount = document.querySelectorAll('model-response').length;
+        if (curCount > prevRespCount || this.getStopButton()) break;
+        await sleep(300);
+      }
+
+      // Phase 2: wait for generation to finish cleanly
+      onProgress?.('Generating image...');
+      const finishDeadline = Date.now() + 240000; // 4 min max
+      let stableSince = 0;
+
+      while (Date.now() < finishDeadline) {
+        if (shouldAbort?.()) return { aborted: true };
+
+        const responses = document.querySelectorAll('model-response');
+        const hasNewResponse = responses.length > prevRespCount;
+        const latest = hasNewResponse ? responses[responses.length - 1] : null;
+        const stopVisible = !!this.getStopButton();
+
+        if (latest && !stopVisible) {
+          const imgs = Array.from(latest.querySelectorAll('generated-image img.image'));
+          const hasLoadedNewImg = imgs.some(
+            (i) => i.src && !prevSrcs.has(i.src) && i.naturalWidth > 0 && i.classList.contains('loaded')
+          );
+          const hasActions = !!latest.querySelector(
+            'button[aria-label="Good response"], button[aria-label="Redo"], button[aria-label="Bad response"]'
+          );
+
+          if (hasLoadedNewImg || hasActions) {
+            if (!stableSince) stableSince = Date.now();
+            if (Date.now() - stableSince >= 1200) {
+              return { aborted: false, hasImage: hasLoadedNewImg };
+            }
+          } else {
+            stableSince = 0;
+          }
+        } else {
+          stableSince = 0;
+        }
+
+        await sleep(500);
+      }
+
+      throw new Error('Timed out waiting for Gemini to finish generating.');
+    },
+  };
+
+  function classifyGeneratedImage(queryText, altText, turnIdx) {
+    const q = (queryText || '').toLowerCase();
+    const a = (altText || '').toLowerCase();
+
+    const tileMatch = q.match(/\btile\s*#?\s*(\d+)\b/i) || a.match(/\btile\s*#?\s*(\d+)\b/i);
+    const isSinglePrompt =
+      /\b(separate image|standalone|upscale|single image|crop|isolating and reproducing tile)\b/i.test(q) ||
+      /\bisolating and reproducing tile\b/i.test(a);
+    const isGridPrompt =
+      /\b(\d+\s*[x×]\s*\d+|grid|photo\s*set|contact\s*sheet|regenerate the grid)\b/i.test(q) ||
+      /\b(photo grid collage|\d+x\d+ photo grid)\b/i.test(a);
+
+    if (isSinglePrompt || (tileMatch && !isGridPrompt)) {
+      const tileNum = tileMatch ? Number(tileMatch[1]) : null;
+      return {
+        isGrid: false,
+        tileNum,
+        label: tileNum ? `Tile ${tileNum}` : `Single #${turnIdx + 1}`,
+      };
+    }
+    if (isGridPrompt || turnIdx === 0) {
+      return { isGrid: true, tileNum: null, label: `Grid #${turnIdx + 1}` };
+    }
+    return { isGrid: false, tileNum: null, label: `Image #${turnIdx + 1}` };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Image Cropping & Downloading (CSP-safe: uses <canvas> + <a download>)
+  // ---------------------------------------------------------------------------
+  async function cropTileToFile(imgEl, tileNum, rows, cols, trimPct = 1.5) {
+    if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) {
+      throw new Error('Source image is not loaded.');
+    }
+    const idx = tileNum - 1;
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+
+    const cellW = imgEl.naturalWidth / cols;
+    const cellH = imgEl.naturalHeight / rows;
+    const insetX = cellW * (Math.max(0, Math.min(15, trimPct)) / 100);
+    const insetY = cellH * (Math.max(0, Math.min(15, trimPct)) / 100);
+
+    const sx = Math.round(c * cellW + insetX);
+    const sy = Math.round(r * cellH + insetY);
+    const sw = Math.max(16, Math.round(cellW - insetX * 2));
+    const sh = Math.max(16, Math.round(cellH - insetY * 2));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Canvas export failed.'))), 'image/png');
+    });
+
+    return new File([blob], `tile-${tileNum}-r${r + 1}c${c + 1}.png`, { type: 'image/png' });
+  }
+
+  async function downloadImageItem(item, filename) {
+    const src = item.imgEl?.src || item.src;
+    if (!src) throw new Error('Missing image source.');
+
+    // Direct <a download> on same-origin blob: URL — zero CSP violation, zero re-encoding!
+    if (src.startsWith('blob:') || src.startsWith('data:')) {
+      const a = document.createElement('a');
+      a.href = src;
+      a.download = filename;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+
+    // Fallback for remote URLs: GM_download or canvas export
+    if (typeof GM_download === 'function') {
+      await new Promise((resolve, reject) => {
+        GM_download({
+          url: src,
+          name: filename,
+          onload: resolve,
+          onerror: (err) => reject(new Error(err?.error || 'GM_download failed')),
+        });
+      });
+      return;
+    }
+
+    const img = item.imgEl;
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Application Controller & State
+  // ---------------------------------------------------------------------------
+  const state = loadState();
+
+  const runtime = {
+    altMode: false,
+    panelOpen: false,
+    stagedRefs: [], // [{ id, file, url, name }]
+    detectedImages: [],
+    selectedImageId: null,
+    selectedTiles: [], // ordered array of 1-based tile numbers
+    selectedExports: new Set(),
+    exportPrefix: '',
+    queue: {
+      running: false,
+      paused: false,
+      abortRequested: false,
+      items: [], // [{ tileNum, mode, status: 'pending'|'running'|'done'|'error', error? }]
+      statusText: '',
+    },
+    toast: null,
+    toastTimer: null,
+  };
+
+  function persist() {
+    saveState(state);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Styles (Shadow DOM isolated + minimal light-DOM helper for inline badges)
+  // ---------------------------------------------------------------------------
+  const SHADOW_CSS = `
+    :host {
+      all: initial;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+      color: #e8eaed;
+      font-size: 13px;
+      line-height: 1.45;
+      --bg: rgba(20, 22, 27, 0.94);
+      --bg-elev: rgba(30, 33, 41, 0.95);
+      --bg-card: rgba(38, 42, 52, 0.72);
+      --border: rgba(255, 255, 255, 0.11);
+      --border-strong: rgba(255, 255, 255, 0.22);
+      --text: #eef1f6;
+      --muted: #9aa3b2;
+      --accent: #8ab4f8;
+      --accent-strong: #669df6;
+      --accent-bg: rgba(138, 180, 248, 0.16);
+      --green: #81c995;
+      --green-bg: rgba(129, 201, 149, 0.16);
+      --red: #f28b82;
+      --red-bg: rgba(242, 139, 130, 0.15);
+      --amber: #fdd663;
+      --radius: 12px;
+      --shadow: 0 18px 48px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+
+    /* Top-right Alt Mode toggle button */
+    .gps-trigger {
+      position: fixed;
+      top: 60px;
+      right: 16px;
+      z-index: 2147483640;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 1px solid rgba(138, 180, 248, 0.42);
+      background: rgba(22, 25, 32, 0.92);
+      color: #eef1f6;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(138, 180, 248, 0.18);
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease, opacity 0.16s ease;
+      user-select: none;
+    }
+    .gps-trigger:hover {
+      transform: translateY(-1px);
+      background: rgba(32, 38, 52, 0.96);
+      border-color: var(--accent);
+    }
+    .gps-trigger.open {
+      background: linear-gradient(135deg, rgba(102, 157, 246, 0.28), rgba(168, 130, 255, 0.24));
+      border-color: var(--accent);
+    }
+    .gps-trigger .badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--accent);
+      color: #10131a;
+    }
+    .gps-trigger .kbd {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--muted);
+      padding: 1px 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.04);
+    }
+    .hidden { display: none !important; }
+
+    /* Main Panel */
+    .gps-panel {
+      position: fixed;
+      top: 104px;
+      right: 16px;
+      width: 450px;
+      max-width: calc(100vw - 32px);
+      max-height: calc(100vh - 122px);
+      z-index: 2147483639;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border-radius: 16px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      overflow: hidden;
+      outline: none;
+      transition: width 0.18s ease, box-shadow 0.14s ease;
+    }
+    .gps-panel:focus-within {
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(138, 180, 248, 0.35);
+    }
+    .gps-panel.wide {
+      width: 660px;
+    }
+
+    /* Header */
+    .gps-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.02);
+      flex-shrink: 0;
+    }
+    .gps-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text);
+    }
+    .gps-brand-dot {
+      color: var(--accent);
+      display: inline-flex;
+    }
+    .gps-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* Tabs */
+    .gps-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(0, 0, 0, 0.16);
+      flex-shrink: 0;
+    }
+    .gps-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 10px;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .gps-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+    .gps-tab.active {
+      color: var(--text);
+      background: var(--accent-bg);
+      border-color: rgba(138, 180, 248, 0.35);
+    }
+    .gps-tab .pill-count {
+      font-size: 10.5px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text);
+    }
+
+    /* Scroll Body */
+    .gps-body {
+      padding: 12px 14px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255,255,255,0.2) transparent;
+    }
+
+    /* Sections & Controls */
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px 11px;
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button.icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    button.icon-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    button.btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    button.btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: var(--border-strong);
+    }
+    button.btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.btn-primary {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #0c1220;
+    }
+    button.btn-primary:hover:not(:disabled) {
+      background: var(--accent);
+    }
+    button.btn-danger {
+      background: var(--red-bg);
+      border-color: rgba(242, 139, 130, 0.35);
+      color: var(--red);
+    }
+    button.btn-sm {
+      padding: 4px 8px;
+      font-size: 11.5px;
+      border-radius: 7px;
+    }
+
+    .chip {
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .chip:hover { color: var(--text); border-color: var(--border-strong); }
+    .chip.active {
+      color: var(--accent);
+      background: var(--accent-bg);
+      border-color: rgba(138, 180, 248, 0.45);
+    }
+
+    textarea, input[type="text"], input[type="number"], select {
+      width: 100%;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: rgba(12, 14, 18, 0.72);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      padding: 8px 10px;
+      outline: none;
+      transition: border-color 0.12s ease;
+    }
+    textarea:focus, input:focus, select:focus {
+      border-color: var(--accent);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 82px;
+      line-height: 1.45;
+    }
+    select { padding: 6px 8px; cursor: pointer; }
+    input[type="number"] { width: 56px; padding: 4px 7px; text-align: center; }
+
+    .hint {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .preview-box {
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(138, 180, 248, 0.08);
+      border: 1px dashed rgba(138, 180, 248, 0.28);
+      font-size: 11.5px;
+      color: #c8dcfb;
+      word-break: break-word;
+    }
+
+    /* Reference Images Dropzone & Thumbs */
+    .dropzone {
+      border: 1.5px dashed rgba(138, 180, 248, 0.35);
+      border-radius: 10px;
+      padding: 12px;
+      text-align: center;
+      cursor: pointer;
+      background: rgba(138, 180, 248, 0.05);
+      transition: all 0.14s ease;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(138, 180, 248, 0.12);
+    }
+    .ref-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+      gap: 7px;
+      margin-top: 4px;
+    }
+    .ref-card {
+      position: relative;
+      aspect-ratio: 3 / 4;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1.5px solid var(--border);
+      background: #111;
+    }
+    .ref-card.is-main {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(138, 180, 248, 0.45);
+    }
+    .ref-card img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .ref-badge {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(12, 14, 18, 0.82);
+      color: #fff;
+    }
+    .ref-card.is-main .ref-badge {
+      background: var(--accent);
+      color: #0b1220;
+    }
+    .ref-actions {
+      position: absolute;
+      inset: auto 0 0 0;
+      display: flex;
+      justify-content: space-between;
+      padding: 3px;
+      background: linear-gradient(transparent, rgba(0, 0, 0, 0.85));
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+    .ref-card:hover .ref-actions { opacity: 1; }
+    .ref-mini-btn {
+      width: 21px;
+      height: 21px;
+      border-radius: 5px;
+      border: none;
+      background: rgba(255, 255, 255, 0.16);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 11px;
+      padding: 0;
+    }
+    .ref-mini-btn:hover { background: rgba(255, 255, 255, 0.3); }
+    .ref-mini-btn.del:hover { background: rgba(242, 139, 130, 0.75); }
+
+    /* Source Strip for Tile Picker */
+    .source-strip {
+      display: flex;
+      gap: 7px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      scrollbar-width: thin;
+    }
+    .source-thumb {
+      position: relative;
+      flex: 0 0 auto;
+      width: 56px;
+      height: 74px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 2px solid transparent;
+      background: #111;
+      cursor: pointer;
+      padding: 0;
+    }
+    .source-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .source-thumb.active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(138, 180, 248, 0.45);
+    }
+    .source-thumb-tag {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      font-size: 9.5px;
+      font-weight: 700;
+      text-align: center;
+      padding: 2px 2px;
+      background: rgba(10, 12, 16, 0.8);
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Interactive Grid Picker */
+    .grid-stage-wrap {
+      display: flex;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.35);
+      border-radius: 10px;
+      padding: 6px;
+      border: 1px solid var(--border);
+    }
+    .grid-stage {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      line-height: 0;
+      border-radius: 7px;
+      overflow: hidden;
+      user-select: none;
+    }
+    .grid-stage img {
+      display: block;
+      max-width: 100%;
+      max-height: 350px;
+      width: auto;
+      height: auto;
+    }
+    .gps-panel.wide .grid-stage img {
+      max-height: 490px;
+    }
+
+    /* Sticky Panel Footer */
+    .gps-footer {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(16, 18, 24, 0.96);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .grid-overlay {
+      position: absolute;
+      inset: 0;
+      display: grid;
+    }
+    .grid-cell {
+      position: relative;
+      border: 1px solid rgba(255, 255, 255, 0.32);
+      background: rgba(0, 0, 0, 0.06);
+      cursor: pointer;
+      transition: background 0.1s ease, box-shadow 0.1s ease;
+    }
+    .grid-cell:hover {
+      background: rgba(138, 180, 248, 0.2);
+      box-shadow: inset 0 0 0 2px rgba(138, 180, 248, 0.75);
+    }
+    .grid-cell.selected {
+      background: rgba(138, 180, 248, 0.26);
+      box-shadow: inset 0 0 0 2.5px var(--accent);
+    }
+    .cell-num {
+      position: absolute;
+      top: 5px;
+      left: 5px;
+      min-width: 21px;
+      height: 21px;
+      padding: 0 5px;
+      border-radius: 6px;
+      background: rgba(12, 14, 20, 0.76);
+      color: #eef1f6;
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+      backdrop-filter: blur(4px);
+    }
+    .grid-cell.selected .cell-num {
+      background: var(--accent);
+      color: #0b1220;
+    }
+    .cell-order {
+      position: absolute;
+      bottom: 5px;
+      right: 5px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: #101520;
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1.1;
+    }
+    .cell-trim-guide {
+      position: absolute;
+      border: 1px dashed rgba(253, 214, 99, 0.85);
+      pointer-events: none;
+    }
+
+    /* Mode Segmented Switch */
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 9px;
+      background: rgba(0, 0, 0, 0.32);
+      border: 1px solid var(--border);
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .segmented button.active {
+      background: var(--accent-bg);
+      color: var(--accent);
+    }
+
+    /* Queue Status Card */
+    .queue-box {
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: rgba(102, 157, 246, 0.12);
+      border: 1px solid rgba(138, 180, 248, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .queue-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .q-chip {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(0,0,0,0.28);
+      color: var(--muted);
+    }
+    .q-chip.running { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+    .q-chip.done { border-color: rgba(129, 201, 149, 0.4); color: var(--green); background: var(--green-bg); }
+    .q-chip.error { border-color: rgba(242, 139, 130, 0.4); color: var(--red); background: var(--red-bg); }
+
+    /* Export Grid */
+    .export-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+      gap: 8px;
+    }
+    .export-card {
+      position: relative;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1.5px solid var(--border);
+      background: #12141a;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+    }
+    .export-card.checked {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(138, 180, 248, 0.45);
+    }
+    .export-thumb-wrap {
+      position: relative;
+      aspect-ratio: 3 / 4;
+      background: #0a0b0e;
+      overflow: hidden;
+    }
+    .export-thumb-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .export-check {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      border: 1.5px solid rgba(255,255,255,0.65);
+      background: rgba(12, 14, 18, 0.72);
+      color: #0b1220;
+      font-weight: 800;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .export-card.checked .export-check {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .export-kind {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(12, 14, 18, 0.8);
+      color: #fff;
+    }
+    .export-kind.single {
+      background: rgba(129, 201, 149, 0.9);
+      color: #091a10;
+    }
+    .export-meta {
+      padding: 6px 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      background: rgba(255,255,255,0.03);
+    }
+    .export-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .export-dims {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    /* Toast */
+    .gps-toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 2147483645;
+      padding: 9px 14px;
+      border-radius: 10px;
+      background: rgba(20, 23, 30, 0.96);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+      max-width: 340px;
+    }
+    .gps-toast.error { border-color: rgba(242, 139, 130, 0.5); color: var(--red); }
+    .gps-toast.success { border-color: rgba(129, 201, 149, 0.5); color: var(--green); }
+  `;
+
+  const LIGHT_CSS = `
+    body:not([data-gps-alt="1"]) .gps-inline-pick-btn {
+      display: none !important;
+    }
+    .gps-inline-pick-btn {
+      position: absolute !important;
+      left: 12px !important;
+      bottom: 12px !important;
+      z-index: 50 !important;
+      display: inline-flex !important;
+      align-items: center !important;
+      gap: 6px !important;
+      padding: 6px 11px !important;
+      border-radius: 999px !important;
+      border: 1px solid rgba(138, 180, 248, 0.55) !important;
+      background: rgba(18, 21, 28, 0.88) !important;
+      color: #eef1f6 !important;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif !important;
+      font-size: 12px !important;
+      font-weight: 600 !important;
+      cursor: pointer !important;
+      backdrop-filter: blur(10px) !important;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4) !important;
+      transition: transform 0.12s ease, background 0.12s ease !important;
+    }
+    .gps-inline-pick-btn:hover {
+      transform: translateY(-1px) !important;
+      background: rgba(34, 44, 64, 0.96) !important;
+    }
+  `;
+
+  // ---------------------------------------------------------------------------
+  // Shadow DOM Mount
+  // ---------------------------------------------------------------------------
+  const lightStyle = document.createElement('style');
+  lightStyle.id = 'gps-light-style';
+  lightStyle.textContent = LIGHT_CSS;
+  document.head.appendChild(lightStyle);
+
+  const host = document.createElement('div');
+  host.id = 'gemini-photoshoot-studio-root';
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  // Prevent keyboard, clipboard, and drag/drop events from bubbling out of the
+  // Shadow DOM to Gemini's global listeners (which see document.activeElement
+  // as the host <div> rather than the inner control and steal focus/files).
+  const stopEventPropagation = (e) => e.stopPropagation();
+  for (const evt of [
+    'keydown',
+    'keypress',
+    'keyup',
+    'beforeinput',
+    'input',
+    'paste',
+    'copy',
+    'cut',
+    'dragenter',
+    'dragover',
+    'dragleave',
+    'drop',
+  ]) {
+    host.addEventListener(evt, stopEventPropagation);
+  }
+
+  function isPanelFocused() {
+    if (!runtime.panelOpen) return false;
+    const panel = shadow.querySelector('.gps-panel');
+    if (!panel || document.activeElement !== host) return false;
+    const active = shadow.activeElement;
+    return active === panel || (!!active && panel.contains(active));
+  }
+
+  function isTextEditable(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return ['text', 'search', 'url', 'email', 'password', 'number'].includes(t);
+    }
+    return !!el.isContentEditable;
+  }
+
+  function clearExternalSelection() {
+    try {
+      const sel = window.getSelection?.();
+      if (!sel || sel.rangeCount === 0 || !sel.anchorNode) return;
+      const anchorRoot = sel.anchorNode.getRootNode?.();
+      if (anchorRoot !== shadow && !host.contains(sel.anchorNode)) {
+        sel.removeAllRanges();
+      }
+    } catch (_) {}
+  }
+
+  function extractClipboardImageFiles(clipboardData) {
+    if (!clipboardData) return [];
+    const files = [];
+    if (clipboardData.files && clipboardData.files.length) {
+      for (const f of clipboardData.files) {
+        if (f && f.type && f.type.startsWith('image/')) files.push(f);
+      }
+    }
+    if (!files.length && clipboardData.items && clipboardData.items.length) {
+      for (const item of clipboardData.items) {
+        if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    return files;
+  }
+
+  const shadowStyle = document.createElement('style');
+  shadowStyle.textContent = SHADOW_CSS;
+  shadow.appendChild(shadowStyle);
+
+  const appRoot = document.createElement('div');
+  shadow.appendChild(appRoot);
+  document.body.appendChild(host);
+
+  function showToast(msg, kind = 'info', duration = 3000) {
+    runtime.toast = { msg, kind };
+    clearTimeout(runtime.toastTimer);
+    renderToastOnly();
+    runtime.toastTimer = setTimeout(() => {
+      runtime.toast = null;
+      renderToastOnly();
+    }, duration);
+  }
+
+  let toastEl = null;
+  function renderToastOnly() {
+    if (toastEl) {
+      toastEl.remove();
+      toastEl = null;
+    }
+    if (runtime.toast) {
+      toastEl = h('div', { class: `gps-toast ${runtime.toast.kind}` }, runtime.toast.msg);
+      shadow.appendChild(toastEl);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Inline "Pick Tiles" buttons on generated images (visible only in Alt Mode)
+  // ---------------------------------------------------------------------------
+  function syncInlineImageButtons() {
+    const images = GeminiDOM.getGeneratedImages();
+    runtime.detectedImages = images;
+
+    // Auto-select latest grid (or latest image) if none selected or current disappeared
+    const stillExists = images.some((i) => i.id === runtime.selectedImageId);
+    if (!stillExists) {
+      const latestGrid = [...images].reverse().find((i) => i.isGrid);
+      runtime.selectedImageId = latestGrid?.id || images[images.length - 1]?.id || null;
+      runtime.selectedTiles = [];
+    }
+
+    if (!runtime.exportPrefix) {
+      runtime.exportPrefix = slugify(GeminiDOM.getChatTitle());
+    }
+
+    // Attach lightweight inline trigger on each generated image container
+    for (const item of images) {
+      const container = item.imgEl.closest('.image-container, .overlay-container');
+      if (!container) continue;
+      if (getComputedStyle(container).position === 'static') {
+        container.style.position = 'relative';
+      }
+      let btn = container.querySelector('.gps-inline-pick-btn');
+      if (!btn) {
+        btn = h(
+          'button',
+          {
+            type: 'button',
+            class: 'gps-inline-pick-btn',
+            title: 'Open in Photoshoot Studio tile picker',
+          },
+          '⊞ Pick Tiles'
+        );
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          runtime.selectedImageId = item.id;
+          runtime.selectedTiles = [];
+          state.activeTab = 'tiles';
+          runtime.panelOpen = true;
+          persist();
+          render({ focusPanel: true });
+        });
+        container.appendChild(btn);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reference Images Staging Helpers
+  // ---------------------------------------------------------------------------
+  function addRefFiles(fileList) {
+    const incoming = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith('image/'));
+    if (!incoming.length) {
+      showToast('No image files found.', 'error');
+      return;
+    }
+    for (const file of incoming) {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const url = URL.createObjectURL(file);
+      runtime.stagedRefs.push({ id, file, url, name: file.name || `ref-${runtime.stagedRefs.length + 1}.png` });
+    }
+    showToast(`Added ${incoming.length} reference image${incoming.length > 1 ? 's' : ''}.`, 'success');
+    render();
+  }
+
+  function removeRef(id) {
+    const idx = runtime.stagedRefs.findIndex((r) => r.id === id);
+    if (idx === -1) return;
+    URL.revokeObjectURL(runtime.stagedRefs[idx].url);
+    runtime.stagedRefs.splice(idx, 1);
+    render();
+  }
+
+  function makeRefMain(id) {
+    const idx = runtime.stagedRefs.findIndex((r) => r.id === id);
+    if (idx <= 0) return;
+    const [item] = runtime.stagedRefs.splice(idx, 1);
+    runtime.stagedRefs.unshift(item);
+    render();
+  }
+
+  function clearRefs() {
+    for (const r of runtime.stagedRefs) URL.revokeObjectURL(r.url);
+    runtime.stagedRefs = [];
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sequential Upscale Queue Runner
+  // ---------------------------------------------------------------------------
+  async function startTileQueue() {
+    if (runtime.queue.running) return;
+    const source = runtime.detectedImages.find((i) => i.id === runtime.selectedImageId);
+    if (!source) {
+      showToast('Select a generated grid image first.', 'error');
+      return;
+    }
+    if (!runtime.selectedTiles.length) {
+      showToast('Click one or more tiles on the grid first.', 'error');
+      return;
+    }
+
+    runtime.queue = {
+      running: true,
+      paused: false,
+      abortRequested: false,
+      items: runtime.selectedTiles.map((tileNum) => ({
+        tileNum,
+        mode: state.upscaleMode,
+        status: 'pending',
+      })),
+      statusText: 'Starting queue...',
+    };
+    render();
+
+    try {
+      for (let i = 0; i < runtime.queue.items.length; i++) {
+        // Handle pause
+        while (runtime.queue.paused && !runtime.queue.abortRequested) {
+          runtime.queue.statusText = `Paused before tile ${runtime.queue.items[i].tileNum}`;
+          render();
+          await sleep(300);
+        }
+        if (runtime.queue.abortRequested) break;
+
+        const job = runtime.queue.items[i];
+        job.status = 'running';
+        runtime.queue.statusText = `Tile ${job.tileNum} (${i + 1}/${runtime.queue.items.length}): preparing...`;
+        render();
+
+        try {
+          // Wait if Gemini is currently busy from a manual prompt
+          while (GeminiDOM.isGenerating() && !runtime.queue.abortRequested) {
+            runtime.queue.statusText = 'Waiting for current Gemini response...';
+            render();
+            await sleep(500);
+          }
+          if (runtime.queue.abortRequested) break;
+
+          const template = job.mode === 'crop' ? state.tileCropPrompt : state.tileTextPrompt;
+          const prompt = renderTileTemplate(template, job.tileNum, state.rows, state.cols);
+          const files = [];
+
+          if (job.mode === 'crop') {
+            runtime.queue.statusText = `Tile ${job.tileNum}: cropping from grid...`;
+            render();
+            const cropped = await cropTileToFile(
+              source.imgEl,
+              job.tileNum,
+              state.rows,
+              state.cols,
+              state.cropTrimPct
+            );
+            files.push(cropped);
+          }
+
+          const res = await GeminiDOM.sendAndWaitForCompletion({
+            prompt,
+            files,
+            onProgress: (txt) => {
+              runtime.queue.statusText = `Tile ${job.tileNum} (${i + 1}/${runtime.queue.items.length}): ${txt}`;
+              render();
+            },
+            shouldAbort: () => runtime.queue.abortRequested,
+          });
+
+          if (res.aborted) {
+            job.status = 'pending';
+            break;
+          }
+
+          job.status = 'done';
+          syncInlineImageButtons();
+          render();
+
+          // Polite cooldown before next tile
+          if (i < runtime.queue.items.length - 1 && !runtime.queue.abortRequested) {
+            runtime.queue.statusText = `Done tile ${job.tileNum}. Cooling down...`;
+            render();
+            await sleep(state.cooldownMs);
+          }
+        } catch (err) {
+          job.status = 'error';
+          job.error = err.message || String(err);
+          showToast(`Tile ${job.tileNum} failed: ${job.error}`, 'error', 4500);
+          render();
+        }
+      }
+    } finally {
+      const doneCount = runtime.queue.items.filter((x) => x.status === 'done').length;
+      const aborted = runtime.queue.abortRequested;
+      runtime.queue.running = false;
+      runtime.queue.paused = false;
+      runtime.queue.statusText = aborted
+        ? `Stopped (${doneCount}/${runtime.queue.items.length} completed)`
+        : `Finished ${doneCount}/${runtime.queue.items.length} tile${doneCount === 1 ? '' : 's'}`;
+      syncInlineImageButtons();
+      render();
+      showToast(runtime.queue.statusText, aborted ? 'info' : 'success');
+    }
+  }
+
+  async function fillFirstTileOnly() {
+    const source = runtime.detectedImages.find((i) => i.id === runtime.selectedImageId);
+    if (!source) return showToast('Select a source image first.', 'error');
+    const tileNum = runtime.selectedTiles[0];
+    if (!tileNum) return showToast('Click a tile on the grid first.', 'error');
+
+    try {
+      const template = state.upscaleMode === 'crop' ? state.tileCropPrompt : state.tileTextPrompt;
+      const prompt = renderTileTemplate(template, tileNum, state.rows, state.cols);
+      if (state.upscaleMode === 'crop') {
+        const cropped = await cropTileToFile(
+          source.imgEl,
+          tileNum,
+          state.rows,
+          state.cols,
+          state.cropTrimPct
+        );
+        await GeminiDOM.attachFiles([cropped], (m) => showToast(m, 'info', 2000));
+      }
+      await GeminiDOM.setPromptText(prompt);
+      showToast(`Filled tile ${tileNum} into Gemini prompt box.`, 'success');
+    } catch (err) {
+      showToast(err.message || String(err), 'error');
+    }
+  }
+
+  async function runMainPhotoshoot({ send }) {
+    try {
+      const prompt = renderMainTemplate(state.mainPrompt, state.rows, state.cols, state.aspect).trim();
+      if (!prompt) return showToast('Main photoshoot prompt is empty.', 'error');
+
+      const files = runtime.stagedRefs.map((r) => r.file);
+      if (files.length) {
+        await GeminiDOM.attachFiles(files, (m) => showToast(m, 'info', 2500));
+      }
+      await GeminiDOM.setPromptText(prompt);
+
+      if (send) {
+        await GeminiDOM.clickSend();
+        showToast(
+          files.length
+            ? `Sent ${files.length} reference image(s) + photoshoot prompt!`
+            : 'Sent photoshoot prompt!',
+          'success'
+        );
+      } else {
+        showToast(
+          files.length
+            ? `Attached ${files.length} image(s) & filled prompt.`
+            : 'Filled photoshoot prompt.',
+          'success'
+        );
+      }
+    } catch (err) {
+      showToast(err.message || String(err), 'error', 4000);
+    }
+  }
+
+  async function sendRegenPrompt() {
+    try {
+      const prompt = renderMainTemplate(state.regenPrompt, state.rows, state.cols, state.aspect).trim();
+      if (!prompt) return showToast('Regenerate prompt is empty.', 'error');
+      await GeminiDOM.setPromptText(prompt);
+      await GeminiDOM.clickSend();
+      showToast('Sent grid regeneration prompt!', 'success');
+    } catch (err) {
+      showToast(err.message || String(err), 'error');
+    }
+  }
+
+  async function downloadSelectedExports() {
+    const chosen = runtime.detectedImages.filter((i) => runtime.selectedExports.has(i.id));
+    if (!chosen.length) return showToast('Select at least one image to download.', 'error');
+
+    const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
+    let ok = 0;
+    const usedNames = new Map();
+
+    for (let i = 0; i < chosen.length; i++) {
+      const item = chosen[i];
+      const baseTag = item.tileNum
+        ? `tile-${item.tileNum}`
+        : item.isGrid
+        ? `grid-t${item.turnIdx}`
+        : `shot-t${item.turnIdx}`;
+      const count = (usedNames.get(baseTag) || 0) + 1;
+      usedNames.set(baseTag, count);
+      const suffix = count > 1 ? `-${count}` : '';
+      const filename = `${prefix}-${baseTag}${suffix}.png`;
+
+      try {
+        await downloadImageItem(item, filename);
+        ok++;
+        if (i < chosen.length - 1) await sleep(320);
+      } catch (err) {
+        showToast(`Failed downloading ${filename}: ${err.message}`, 'error');
+      }
+    }
+    showToast(`Downloaded ${ok}/${chosen.length} image${ok === 1 ? '' : 's'}.`, 'success');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Preset Management
+  // ---------------------------------------------------------------------------
+  function applyPreset(presetId) {
+    const p = state.presets.find((x) => x.id === presetId);
+    if (!p) return;
+    state.activePresetId = p.id;
+    state.rows = p.rows || 3;
+    state.cols = p.cols || 3;
+    state.aspect = p.aspect || '3:4';
+    state.mainPrompt = p.mainPrompt ?? state.mainPrompt;
+    state.tileTextPrompt = p.tileTextPrompt ?? state.tileTextPrompt;
+    state.tileCropPrompt = p.tileCropPrompt ?? state.tileCropPrompt;
+    persist();
+    showToast(`Loaded preset "${p.name}"`, 'success', 2000);
+    render();
+  }
+
+  function saveCurrentPreset(asNew = false) {
+    if (asNew) {
+      const name = window.prompt('New preset name:', `${state.rows}×${state.cols} Custom`);
+      if (!name || !name.trim()) return;
+      const newPreset = {
+        id: 'preset-' + Date.now(),
+        name: name.trim(),
+        rows: state.rows,
+        cols: state.cols,
+        aspect: state.aspect,
+        mainPrompt: state.mainPrompt,
+        tileTextPrompt: state.tileTextPrompt,
+        tileCropPrompt: state.tileCropPrompt,
+      };
+      state.presets.push(newPreset);
+      state.activePresetId = newPreset.id;
+      persist();
+      showToast(`Saved new preset "${newPreset.name}"`, 'success');
+      render();
+      return;
+    }
+
+    const existing = state.presets.find((x) => x.id === state.activePresetId);
+    if (existing) {
+      existing.rows = state.rows;
+      existing.cols = state.cols;
+      existing.aspect = state.aspect;
+      existing.mainPrompt = state.mainPrompt;
+      existing.tileTextPrompt = state.tileTextPrompt;
+      existing.tileCropPrompt = state.tileCropPrompt;
+      persist();
+      showToast(`Updated preset "${existing.name}"`, 'success');
+      render();
+    } else {
+      saveCurrentPreset(true);
+    }
+  }
+
+  function deleteCurrentPreset() {
+    if (state.presets.length <= 1) {
+      return showToast('Keep at least one preset.', 'error');
+    }
+    const idx = state.presets.findIndex((x) => x.id === state.activePresetId);
+    if (idx === -1) return;
+    const removed = state.presets.splice(idx, 1)[0];
+    state.activePresetId = state.presets[0].id;
+    persist();
+    showToast(`Deleted preset "${removed.name}"`, 'info');
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // UI Rendering (Pure DOM, Shadow Root)
+  // ---------------------------------------------------------------------------
+  function renderShootTab() {
+    const fileInput = h('input', {
+      type: 'file',
+      accept: 'image/*',
+      multiple: true,
+      style: { display: 'none' },
+      onChange: (e) => {
+        if (e.target.files?.length) addRefFiles(e.target.files);
+        e.target.value = '';
+      },
+    });
+
+    const dropzone = h(
+      'div',
+      {
+        class: 'dropzone',
+        tabindex: '0',
+        onClick: () => fileInput.click(),
+      },
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', fontWeight: '600' } },
+        ICONS.upload(),
+        runtime.stagedRefs.length
+          ? `Add more reference images (${runtime.stagedRefs.length} staged)`
+          : 'Drop, click, or paste 4–5 reference images'
+      ),
+      h(
+        'div',
+        { class: 'hint', style: { marginTop: '3px' } },
+        'Image #1 is uploaded first as the primary subject; click ★ on any photo to make it #1.'
+      )
+    );
+
+    const refGrid = runtime.stagedRefs.length
+      ? h(
+          'div',
+          { class: 'ref-grid' },
+          runtime.stagedRefs.map((ref, idx) =>
+            h(
+              'div',
+              { class: `ref-card ${idx === 0 ? 'is-main' : ''}`, title: ref.name },
+              h('img', { src: ref.url, alt: ref.name }),
+              h('div', { class: 'ref-badge' }, idx === 0 ? '#1 MAIN' : `#${idx + 1}`),
+              h(
+                'div',
+                { class: 'ref-actions' },
+                idx > 0
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'ref-mini-btn',
+                        title: 'Promote to #1 main reference',
+                        onClick: (e) => {
+                          e.stopPropagation();
+                          makeRefMain(ref.id);
+                        },
+                      },
+                      ICONS.star()
+                    )
+                  : h('span'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'ref-mini-btn del',
+                    title: 'Remove image',
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      removeRef(ref.id);
+                    },
+                  },
+                  '×'
+                )
+              )
+            )
+          )
+        )
+      : null;
+
+    // Grid presets & aspect ratio
+    const gridSizes = [
+      [3, 3],
+      [2, 2],
+      [2, 3],
+      [3, 2],
+      [4, 2],
+    ];
+    const aspects = ['3:4', '2:3', '4:5', '1:1', '9:16', '16:9'];
+
+    const presetSelect = h(
+      'select',
+      {
+        style: { flex: '1', minWidth: '140px' },
+        onChange: (e) => applyPreset(e.target.value),
+      },
+      state.presets.map((p) =>
+        h('option', { value: p.id, selected: p.id === state.activePresetId }, p.name)
+      )
+    );
+
+    const mainTextarea = h('textarea', {
+      value: state.mainPrompt,
+      dataset: { focusId: 'main-prompt' },
+      placeholder: 'Enter your main photoshoot grid prompt...',
+      style: { minHeight: '96px' },
+      onInput: (e) => {
+        state.mainPrompt = e.target.value;
+        persist();
+        const pv = shadow.getElementById('gps-main-preview');
+        if (pv) pv.textContent = renderMainTemplate(state.mainPrompt, state.rows, state.cols, state.aspect);
+      },
+    });
+
+    const regenInput = h('input', {
+      type: 'text',
+      value: state.regenPrompt,
+      dataset: { focusId: 'regen-prompt' },
+      placeholder: 'Follow-up grid regeneration prompt...',
+      style: { flex: '1' },
+      onInput: (e) => {
+        state.regenPrompt = e.target.value;
+        persist();
+      },
+    });
+
+    const refSection = h(
+      'div',
+      {
+        class: 'section',
+        onDragEnter: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropzone.classList.add('dragover');
+        },
+        onDragOver: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropzone.classList.add('dragover');
+        },
+        onDragLeave: (e) => {
+          e.stopPropagation();
+          if (!refSection.contains(e.relatedTarget)) {
+            dropzone.classList.remove('dragover');
+          }
+        },
+        onDrop: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropzone.classList.remove('dragover');
+          if (e.dataTransfer?.files?.length) addRefFiles(e.dataTransfer.files);
+        },
+      },
+      h(
+        'div',
+        { class: 'section-head' },
+        h('span', { class: 'section-title' }, `Reference Images (${runtime.stagedRefs.length})`),
+        runtime.stagedRefs.length
+          ? h(
+              'button',
+              { type: 'button', class: 'btn btn-sm', onClick: clearRefs },
+              'Clear All'
+            )
+          : h('span', { class: 'hint' }, 'Optional if already attached in Gemini')
+      ),
+      fileInput,
+      dropzone,
+      refGrid
+    );
+
+    return h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+
+      // Section 1: Reference images
+      refSection,
+
+      // Section 2: Main Photoshoot Prompt & Presets
+      h(
+        'div',
+        { class: 'section' },
+        h(
+          'div',
+          { class: 'section-head' },
+          h('span', { class: 'section-title' }, 'Main Photoshoot Prompt'),
+          h(
+            'div',
+            { class: 'row' },
+            h('button', { type: 'button', class: 'btn btn-sm', title: 'Update active preset', onClick: () => saveCurrentPreset(false) }, ICONS.save(), 'Save'),
+            h('button', { type: 'button', class: 'btn btn-sm', title: 'Save as new preset', onClick: () => saveCurrentPreset(true) }, ICONS.plus(), 'New'),
+            h('button', { type: 'button', class: 'icon-btn', title: 'Delete active preset', onClick: deleteCurrentPreset }, ICONS.trash())
+          )
+        ),
+        h('div', { class: 'row' }, presetSelect),
+
+        // Grid + Aspect row
+        h(
+          'div',
+          { class: 'row-between' },
+          h(
+            'div',
+            { class: 'row' },
+            h('span', { class: 'hint' }, 'Grid:'),
+            gridSizes.map(([r, c]) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: `chip ${state.rows === r && state.cols === c ? 'active' : ''}`,
+                  onClick: () => {
+                    state.rows = r;
+                    state.cols = c;
+                    runtime.selectedTiles = [];
+                    persist();
+                    render();
+                  },
+                },
+                `${r}×${c}`
+              )
+            )
+          )
+        ),
+        h(
+          'div',
+          { class: 'row' },
+          h('span', { class: 'hint' }, 'Aspect:'),
+          aspects.map((ar) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `chip ${state.aspect === ar ? 'active' : ''}`,
+                onClick: () => {
+                  state.aspect = ar;
+                  persist();
+                  render();
+                },
+              },
+              ar
+            )
+          )
+        ),
+
+        mainTextarea,
+
+        h(
+          'div',
+          { class: 'row' },
+          h('span', { class: 'hint' }, 'Tokens:'),
+          ['{grid}', '{aspect}', '{rows}', '{cols}'].map((tok) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'chip',
+                onClick: () => insertTokenIntoTextarea(mainTextarea, tok, (v) => { state.mainPrompt = v; persist(); }),
+              },
+              tok
+            )
+          )
+        ),
+
+        h(
+          'div',
+          { id: 'gps-main-preview', class: 'preview-box' },
+          renderMainTemplate(state.mainPrompt, state.rows, state.cols, state.aspect)
+        ),
+
+        h(
+          'div',
+          { class: 'row', style: { marginTop: '2px' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn',
+              style: { flex: '1' },
+              onClick: () => runMainPhotoshoot({ send: false }),
+            },
+            runtime.stagedRefs.length ? `Attach (${runtime.stagedRefs.length}) & Fill` : 'Fill Prompt'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-primary',
+              style: { flex: '1.3' },
+              onClick: () => runMainPhotoshoot({ send: true }),
+            },
+            ICONS.send(),
+            runtime.stagedRefs.length ? `Attach (${runtime.stagedRefs.length}) & Send` : 'Send Grid Prompt'
+          )
+        )
+      ),
+
+      // Section 3: Quick Regenerate Grid
+      h(
+        'div',
+        { class: 'section' },
+        h('div', { class: 'section-title' }, 'Quick Grid Follow-up / Regenerate'),
+        h(
+          'div',
+          { class: 'row' },
+          regenInput,
+          h(
+            'button',
+            { type: 'button', class: 'btn', onClick: sendRegenPrompt },
+            ICONS.send(),
+            'Send'
+          )
+        )
+      )
+    );
+  }
+
+  function insertTokenIntoTextarea(textarea, token, onChange) {
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const next = textarea.value.slice(0, start) + token + textarea.value.slice(end);
+    textarea.value = next;
+    textarea.focus();
+    textarea.setSelectionRange(start + token.length, start + token.length);
+    onChange(next);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function renderTilesTab() {
+    const images = runtime.detectedImages;
+    const current = images.find((i) => i.id === runtime.selectedImageId) || null;
+    const totalTiles = state.rows * state.cols;
+
+    // Source strip
+    const sourceStrip = images.length
+      ? h(
+          'div',
+          { class: 'source-strip' },
+          images.map((item) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: `source-thumb ${item.id === runtime.selectedImageId ? 'active' : ''}`,
+                title: `Turn ${item.turnIdx} · ${item.label} (${item.naturalWidth}×${item.naturalHeight})`,
+                onClick: () => {
+                  runtime.selectedImageId = item.id;
+                  runtime.selectedTiles = [];
+                  render();
+                },
+              },
+              h('img', { src: item.src, alt: item.label }),
+              h('div', { class: 'source-thumb-tag' }, item.label)
+            )
+          )
+        )
+      : h('div', { class: 'hint' }, 'No generated images found in this chat yet. Generate a photoshoot grid first!');
+
+    // Interactive grid stage
+    let gridStage = null;
+    if (current) {
+      const cells = [];
+      for (let t = 1; t <= totalTiles; t++) {
+        const orderIdx = runtime.selectedTiles.indexOf(t);
+        const isSel = orderIdx !== -1;
+        const trim = state.cropTrimPct;
+        cells.push(
+          h(
+            'div',
+            {
+              class: `grid-cell ${isSel ? 'selected' : ''}`,
+              title: `Tile ${t} (${tilePositionLabel(t, state.rows, state.cols)})`,
+              onClick: () => {
+                if (isSel) {
+                  runtime.selectedTiles = runtime.selectedTiles.filter((x) => x !== t);
+                } else {
+                  runtime.selectedTiles = [...runtime.selectedTiles, t];
+                }
+                render();
+              },
+            },
+            h('span', { class: 'cell-num' }, String(t)),
+            isSel ? h('span', { class: 'cell-order' }, `#${orderIdx + 1}`) : null,
+            isSel && state.upscaleMode === 'crop' && trim > 0
+              ? h('div', {
+                  class: 'cell-trim-guide',
+                  style: {
+                    top: `${trim}%`,
+                    left: `${trim}%`,
+                    right: `${trim}%`,
+                    bottom: `${trim}%`,
+                  },
+                })
+              : null
+          )
+        );
+      }
+
+      gridStage = h(
+        'div',
+        { class: 'grid-stage-wrap' },
+        h(
+          'div',
+          { class: 'grid-stage' },
+          h('img', { src: current.src, alt: current.label }),
+          h(
+            'div',
+            {
+              class: 'grid-overlay',
+              style: {
+                gridTemplateColumns: `repeat(${state.cols}, 1fr)`,
+                gridTemplateRows: `repeat(${state.rows}, 1fr)`,
+              },
+            },
+            cells
+          )
+        )
+      );
+    }
+
+    // Active tile prompt editor (Text Ref vs Crop & Upload)
+    const isCropMode = state.upscaleMode === 'crop';
+    const activeTilePrompt = isCropMode ? state.tileCropPrompt : state.tileTextPrompt;
+    const sampleTile = runtime.selectedTiles[0] || 1;
+
+    const tileTextarea = h('textarea', {
+      value: activeTilePrompt,
+      dataset: { focusId: 'tile-prompt' },
+      style: { minHeight: '70px' },
+      placeholder: isCropMode ? 'Prompt sent alongside the cropped tile image...' : 'Prompt for generating an individual tile...',
+      onInput: (e) => {
+        if (isCropMode) state.tileCropPrompt = e.target.value;
+        else state.tileTextPrompt = e.target.value;
+        persist();
+        const pv = shadow.getElementById('gps-tile-preview');
+        if (pv) pv.textContent = renderTileTemplate(e.target.value, sampleTile, state.rows, state.cols);
+      },
+    });
+
+    // Queue status panel
+    const queueBox =
+      runtime.queue.running || runtime.queue.items.length
+        ? h(
+            'div',
+            { class: 'queue-box' },
+            h(
+              'div',
+              { class: 'row-between' },
+              h('span', { style: { fontWeight: '700', fontSize: '12px' } }, runtime.queue.statusText || 'Queue'),
+              runtime.queue.running
+                ? h(
+                    'div',
+                    { class: 'row' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-sm',
+                        onClick: () => {
+                          runtime.queue.paused = !runtime.queue.paused;
+                          render();
+                        },
+                      },
+                      runtime.queue.paused ? ICONS.play() : ICONS.pause(),
+                      runtime.queue.paused ? 'Resume' : 'Pause'
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        class: 'btn btn-sm btn-danger',
+                        onClick: () => {
+                          runtime.queue.abortRequested = true;
+                          runtime.queue.paused = false;
+                          render();
+                        },
+                      },
+                      ICONS.stop(),
+                      'Stop'
+                    )
+                  )
+                : h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'btn btn-sm',
+                      onClick: () => {
+                        runtime.queue.items = [];
+                        runtime.queue.statusText = '';
+                        render();
+                      },
+                    },
+                    'Dismiss'
+                  )
+            ),
+            h(
+              'div',
+              { class: 'queue-chips' },
+              runtime.queue.items.map((job) =>
+                h(
+                  'span',
+                  { class: `q-chip ${job.status}`, title: job.error || job.status },
+                  `Tile ${job.tileNum} · ${
+                    job.status === 'done'
+                      ? '✓'
+                      : job.status === 'running'
+                      ? '⚡'
+                      : job.status === 'error'
+                      ? '✕'
+                      : '…'
+                  }`
+                )
+              )
+            )
+          )
+        : null;
+
+    return h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+
+      // Section 1: Source image & interactive grid
+      h(
+        'div',
+        { class: 'section' },
+        h(
+          'div',
+          { class: 'section-head' },
+          h('span', { class: 'section-title' }, `Pick Grid Image (${images.length})`),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              onClick: () => {
+                syncInlineImageButtons();
+                render();
+                showToast(`Found ${runtime.detectedImages.length} generated image(s).`, 'info', 1800);
+              },
+            },
+            ICONS.refresh(),
+            'Scan'
+          )
+        ),
+        sourceStrip,
+
+        current
+          ? h(
+              'div',
+              { class: 'row-between', style: { marginTop: '4px' } },
+              h(
+                'div',
+                { class: 'row' },
+                h('span', { class: 'hint' }, 'Grid:'),
+                h('input', {
+                  type: 'number',
+                  min: '1',
+                  max: '6',
+                  value: String(state.rows),
+                  dataset: { focusId: 'grid-rows' },
+                  title: 'Rows',
+                  onChange: (e) => {
+                    state.rows = Math.max(1, Math.min(6, Number(e.target.value) || 3));
+                    runtime.selectedTiles = runtime.selectedTiles.filter((t) => t <= state.rows * state.cols);
+                    persist();
+                    render();
+                  },
+                }),
+                h('span', { class: 'hint' }, '×'),
+                h('input', {
+                  type: 'number',
+                  min: '1',
+                  max: '6',
+                  value: String(state.cols),
+                  dataset: { focusId: 'grid-cols' },
+                  title: 'Columns',
+                  onChange: (e) => {
+                    state.cols = Math.max(1, Math.min(6, Number(e.target.value) || 3));
+                    runtime.selectedTiles = runtime.selectedTiles.filter((t) => t <= state.rows * state.cols);
+                    persist();
+                    render();
+                  },
+                })
+              ),
+              h(
+                'div',
+                { class: 'row' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-sm',
+                    onClick: () => {
+                      runtime.selectedTiles = Array.from({ length: totalTiles }, (_, i) => i + 1);
+                      render();
+                    },
+                  },
+                  'All'
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    class: 'btn btn-sm',
+                    onClick: () => {
+                      runtime.selectedTiles = [];
+                      render();
+                    },
+                  },
+                  'Clear'
+                )
+              )
+            )
+          : null,
+
+        gridStage
+      ),
+
+      // Section 2: Tile Upscale Mode + Editable Individual Tile Prompt
+      h(
+        'div',
+        { class: 'section' },
+        h(
+          'div',
+          { class: 'section-head' },
+          h('span', { class: 'section-title' }, 'Individual Tile Prompt'),
+          h(
+            'div',
+            { class: 'segmented', title: 'Choose text reference or client-side crop & upload' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: !isCropMode ? 'active' : '',
+                onClick: () => {
+                  state.upscaleMode = 'text';
+                  persist();
+                  render();
+                },
+              },
+              'Text Ref'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: isCropMode ? 'active' : '',
+                onClick: () => {
+                  state.upscaleMode = 'crop';
+                  persist();
+                  render();
+                },
+              },
+              'Crop & Upload'
+            )
+          )
+        ),
+
+        isCropMode
+          ? h(
+              'div',
+              { class: 'row-between' },
+              h('span', { class: 'hint' }, `Border trim inset: ${state.cropTrimPct.toFixed(1)}%`),
+              h('input', {
+                type: 'range',
+                min: '0',
+                max: '8',
+                step: '0.5',
+                value: String(state.cropTrimPct),
+                style: { width: '140px' },
+                onInput: (e) => {
+                  state.cropTrimPct = Number(e.target.value);
+                  persist();
+                  render();
+                },
+              })
+            )
+          : null,
+
+        tileTextarea,
+
+        h(
+          'div',
+          { class: 'row' },
+          h('span', { class: 'hint' }, 'Tokens:'),
+          ['{tile}', '{row}', '{col}', '{pos}', '{grid}'].map((tok) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'chip',
+                onClick: () =>
+                  insertTokenIntoTextarea(tileTextarea, tok, (v) => {
+                    if (isCropMode) state.tileCropPrompt = v;
+                    else state.tileTextPrompt = v;
+                    persist();
+                  }),
+              },
+              tok
+            )
+          )
+        ),
+
+        h(
+          'div',
+          { id: 'gps-tile-preview', class: 'preview-box' },
+          renderTileTemplate(activeTilePrompt, sampleTile, state.rows, state.cols)
+        )
+      ),
+
+      queueBox
+    );
+  }
+
+  function renderExportTab() {
+    const images = runtime.detectedImages;
+    const singles = images.filter((i) => !i.isGrid);
+    const checkedCount = images.filter((i) => runtime.selectedExports.has(i.id)).length;
+
+    return h(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+      h(
+        'div',
+        { class: 'section' },
+        h(
+          'div',
+          { class: 'section-head' },
+          h('span', { class: 'section-title' }, `Generated Images (${images.length})`),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm',
+              onClick: () => {
+                syncInlineImageButtons();
+                render();
+              },
+            },
+            ICONS.refresh(),
+            'Refresh'
+          )
+        ),
+
+        h(
+          'div',
+          { class: 'row' },
+          h('span', { class: 'hint' }, 'Filename prefix:'),
+          h('input', {
+            type: 'text',
+            value: runtime.exportPrefix || slugify(GeminiDOM.getChatTitle()),
+            dataset: { focusId: 'export-prefix' },
+            style: { flex: '1', padding: '5px 8px' },
+            onInput: (e) => {
+              runtime.exportPrefix = e.target.value;
+            },
+          })
+        ),
+
+        h(
+          'div',
+          { class: 'row-between' },
+          h(
+            'div',
+            { class: 'row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                disabled: !singles.length,
+                onClick: () => {
+                  runtime.selectedExports = new Set(singles.map((i) => i.id));
+                  render();
+                },
+              },
+              `Singles Only (${singles.length})`
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => {
+                  runtime.selectedExports = new Set(images.map((i) => i.id));
+                  render();
+                },
+              },
+              'All'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn btn-sm',
+                onClick: () => {
+                  runtime.selectedExports.clear();
+                  render();
+                },
+              },
+              'None'
+            )
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-primary btn-sm',
+              disabled: !checkedCount,
+              onClick: downloadSelectedExports,
+            },
+            ICONS.download(),
+            `Download (${checkedCount})`
+          )
+        )
+      ),
+
+      images.length
+        ? h(
+            'div',
+            { class: 'export-grid' },
+            images.map((item) => {
+              const checked = runtime.selectedExports.has(item.id);
+              return h(
+                'div',
+                {
+                  class: `export-card ${checked ? 'checked' : ''}`,
+                  onClick: () => {
+                    if (checked) runtime.selectedExports.delete(item.id);
+                    else runtime.selectedExports.add(item.id);
+                    render();
+                  },
+                },
+                h(
+                  'div',
+                  { class: 'export-thumb-wrap' },
+                  h('img', { src: item.src, alt: item.label }),
+                  h('span', { class: 'export-check' }, checked ? '✓' : ''),
+                  h('span', { class: `export-kind ${item.isGrid ? '' : 'single'}` }, item.isGrid ? 'GRID' : item.label)
+                ),
+                h(
+                  'div',
+                  { class: 'export-meta' },
+                  h(
+                    'div',
+                    { style: { minWidth: '0' } },
+                    h('div', { class: 'export-label' }, `T${item.turnIdx} · ${item.label}`),
+                    h('div', { class: 'export-dims' }, `${item.naturalWidth}×${item.naturalHeight}`)
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: 'icon-btn',
+                      title: 'Download this image',
+                      onClick: async (e) => {
+                        e.stopPropagation();
+                        const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
+                        const tag = item.tileNum ? `tile-${item.tileNum}` : item.isGrid ? `grid-t${item.turnIdx}` : `shot-t${item.turnIdx}`;
+                        try {
+                          await downloadImageItem(item, `${prefix}-${tag}.png`);
+                          showToast(`Downloaded ${prefix}-${tag}.png`, 'success', 2000);
+                        } catch (err) {
+                          showToast(err.message, 'error');
+                        }
+                      },
+                    },
+                    ICONS.download()
+                  )
+                )
+              );
+            })
+          )
+        : h('div', { class: 'section hint', style: { textAlign: 'center', padding: '20px' } }, 'No generated images in this chat yet.')
+    );
+  }
+
+  function renderPanelFooter() {
+    if (state.activeTab === 'tiles') {
+      const isCropMode = state.upscaleMode === 'crop';
+      return h(
+        'div',
+        { class: 'gps-footer' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn',
+            disabled: !runtime.selectedTiles.length || runtime.queue.running,
+            onClick: fillFirstTileOnly,
+          },
+          'Fill 1st'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn btn-primary',
+            style: { flex: '1' },
+            disabled: !runtime.selectedTiles.length || runtime.queue.running,
+            onClick: startTileQueue,
+          },
+          ICONS.play(),
+          runtime.selectedTiles.length
+            ? `Upscale ${runtime.selectedTiles.length} Tile${runtime.selectedTiles.length > 1 ? 's' : ''} (${isCropMode ? 'Crop' : 'Text'})`
+            : 'Select Tiles Above'
+        )
+      );
+    }
+    return null;
+  }
+
+  function render(opts = {}) {
+    // Preserve scroll positions and focus across re-renders
+    const prevBodyScroll = shadow.querySelector('.gps-body')?.scrollTop || 0;
+    const prevStripScroll = shadow.querySelector('.source-strip')?.scrollLeft || 0;
+    const prevActive = document.activeElement === host ? shadow.activeElement : null;
+    const prevFocusId = prevActive?.dataset?.focusId || null;
+    let prevSelStart = null;
+    let prevSelEnd = null;
+    if (prevFocusId && prevActive && typeof prevActive.selectionStart === 'number') {
+      try {
+        prevSelStart = prevActive.selectionStart;
+        prevSelEnd = prevActive.selectionEnd;
+      } catch (_) {}
+    }
+    const hadPanelFocus = prevActive !== null && shadow.querySelector('.gps-panel')?.contains(prevActive);
+    const shouldFocusPanel = !!opts.focusPanel || hadPanelFocus;
+
+    document.body.dataset.gpsAlt = runtime.altMode ? '1' : '0';
+
+    const doneInQueue = runtime.queue.items.filter((x) => x.status === 'done').length;
+    const queueBadge = runtime.queue.running
+      ? h('span', { class: 'badge' }, `${doneInQueue}/${runtime.queue.items.length}`)
+      : null;
+
+    // Top-right button (visible whenever Alt Mode is toggled ON, or while a queue is actively running)
+    const showTrigger = runtime.altMode || runtime.queue.running;
+    const triggerBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: `gps-trigger ${runtime.panelOpen ? 'open' : ''} ${showTrigger ? '' : 'hidden'}`,
+        title: 'Open Gemini Photoshoot Studio (tap Alt/Option to hide)',
+        onClick: () => {
+          runtime.panelOpen = !runtime.panelOpen;
+          if (runtime.panelOpen) syncInlineImageButtons();
+          render({ focusPanel: runtime.panelOpen });
+        },
+      },
+      h('span', { style: { color: 'var(--accent)', display: 'inline-flex' } }, ICONS.sparkle()),
+      'Photoshoot',
+      queueBadge,
+      h('span', { class: 'kbd' }, '⌥')
+    );
+
+    let panelEl = null;
+    if (runtime.panelOpen) {
+      const tabContent =
+        state.activeTab === 'shoot'
+          ? renderShootTab()
+          : state.activeTab === 'tiles'
+          ? renderTilesTab()
+          : renderExportTab();
+
+      panelEl = h(
+        'div',
+        {
+          class: `gps-panel ${state.widePanel ? 'wide' : ''}`,
+          tabindex: '-1',
+          onPointerDown: (e) => {
+            clearExternalSelection();
+            const path = e.composedPath();
+            const interactive = path.find(
+              (n) => n instanceof HTMLElement && /^(TEXTAREA|INPUT|SELECT|OPTION|BUTTON|A)$/.test(n.tagName)
+            );
+            if (!interactive) {
+              panelEl.focus({ preventScroll: true });
+            }
+          },
+        },
+        h(
+          'div',
+          { class: 'gps-header' },
+          h(
+            'div',
+            { class: 'gps-brand' },
+            h('span', { class: 'gps-brand-dot' }, ICONS.sparkle()),
+            'Photoshoot Studio'
+          ),
+          h(
+            'div',
+            { class: 'gps-header-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'icon-btn',
+                title: state.widePanel ? 'Compact width' : 'Wide view (better for grid picking)',
+                onClick: () => {
+                  state.widePanel = !state.widePanel;
+                  persist();
+                  render();
+                },
+              },
+              ICONS.expand()
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'icon-btn',
+                title: 'Close panel (Esc)',
+                onClick: () => {
+                  runtime.panelOpen = false;
+                  render();
+                },
+              },
+              ICONS.close()
+            )
+          )
+        ),
+        h(
+          'div',
+          { class: 'gps-tabs' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `gps-tab ${state.activeTab === 'shoot' ? 'active' : ''}`,
+              onClick: () => {
+                state.activeTab = 'shoot';
+                persist();
+                render();
+              },
+            },
+            ICONS.sparkle(),
+            'Shoot',
+            runtime.stagedRefs.length ? h('span', { class: 'pill-count' }, String(runtime.stagedRefs.length)) : null
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `gps-tab ${state.activeTab === 'tiles' ? 'active' : ''}`,
+              onClick: () => {
+                state.activeTab = 'tiles';
+                syncInlineImageButtons();
+                persist();
+                render();
+              },
+            },
+            ICONS.grid(),
+            'Tiles',
+            runtime.selectedTiles.length ? h('span', { class: 'pill-count' }, String(runtime.selectedTiles.length)) : null
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: `gps-tab ${state.activeTab === 'export' ? 'active' : ''}`,
+              onClick: () => {
+                state.activeTab = 'export';
+                syncInlineImageButtons();
+                persist();
+                render();
+              },
+            },
+            ICONS.download(),
+            'Export',
+            runtime.detectedImages.length ? h('span', { class: 'pill-count' }, String(runtime.detectedImages.length)) : null
+          )
+        ),
+        h('div', { class: 'gps-body' }, tabContent),
+        renderPanelFooter()
+      );
+    }
+
+    appRoot.replaceChildren(triggerBtn, ...(panelEl ? [panelEl] : []));
+
+    // Restore scroll positions
+    const newBody = shadow.querySelector('.gps-body');
+    if (newBody && prevBodyScroll) newBody.scrollTop = prevBodyScroll;
+    const newStrip = shadow.querySelector('.source-strip');
+    if (newStrip && prevStripScroll) newStrip.scrollLeft = prevStripScroll;
+
+    // Preserve focus inside the studio panel across re-renders
+    if (runtime.panelOpen && panelEl) {
+      if (prevFocusId) {
+        const target = shadow.querySelector(`[data-focus-id="${prevFocusId}"]`);
+        if (target) {
+          target.focus({ preventScroll: true });
+          if (prevSelStart !== null && typeof target.setSelectionRange === 'function') {
+            try {
+              target.setSelectionRange(prevSelStart, prevSelEnd ?? prevSelStart);
+            } catch (_) {}
+          }
+        } else if (shouldFocusPanel) {
+          clearExternalSelection();
+          panelEl.focus({ preventScroll: true });
+        }
+      } else if (shouldFocusPanel) {
+        clearExternalSelection();
+        panelEl.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Alt / Option Mode Toggle (solo Alt tap, never triggers on Option+key combos)
+  // ---------------------------------------------------------------------------
+  let altSolo = false;
+
+  function onKeyDown(e) {
+    if (e.key === 'Alt') {
+      if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        altSolo = true;
+      }
+      return;
+    }
+    // Any other key cancels solo Alt (preserves Option+Arrow, Option+Backspace, accented chars, etc.)
+    altSolo = false;
+
+    if (e.key === 'Escape' && runtime.panelOpen) {
+      runtime.panelOpen = false;
+      render();
+    }
+  }
+
+  function onKeyUp(e) {
+    if (e.key === 'Alt' && altSolo) {
+      altSolo = false;
+      runtime.altMode = !runtime.altMode;
+      if (runtime.altMode) {
+        syncInlineImageButtons();
+      } else {
+        runtime.panelOpen = false;
+      }
+      render();
+    }
+  }
+
+  function cancelAltSolo() {
+    altSolo = false;
+  }
+
+  function onWindowPaste(e) {
+    if (!isPanelFocused()) return;
+
+    const imgFiles = extractClipboardImageFiles(e.clipboardData);
+    const activeInner = shadow.activeElement;
+
+    if (imgFiles.length) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      addRefFiles(imgFiles);
+      return;
+    }
+
+    // Allow text pasting into text inputs/textareas inside the studio,
+    // but block non-image pastes when focused elsewhere in the panel so
+    // a stale selection in Gemini's editor cannot steal the paste.
+    if (!isTextEditable(activeInner)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }
+
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('keyup', onKeyUp, true);
+  window.addEventListener('paste', onWindowPaste, true);
+  window.addEventListener('pointerdown', cancelAltSolo, true);
+  window.addEventListener('blur', cancelAltSolo);
+
+  // ---------------------------------------------------------------------------
+  // DOM & SPA Route Observer
+  // ---------------------------------------------------------------------------
+  let lastUrl = location.href;
+  let lastImgSig = '';
+  let syncTimer = null;
+
+  function scheduleSync() {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => {
+      const urlChanged = location.href !== lastUrl;
+      if (urlChanged) {
+        lastUrl = location.href;
+        runtime.selectedImageId = null;
+        runtime.selectedTiles = [];
+        runtime.selectedExports.clear();
+        runtime.exportPrefix = '';
+      }
+
+      const imgs = GeminiDOM.getGeneratedImages();
+      const sig = imgs.map((i) => `${i.id}:${i.naturalWidth}x${i.naturalHeight}`).join('|');
+      if (urlChanged || sig !== lastImgSig) {
+        lastImgSig = sig;
+        syncInlineImageButtons();
+        if (runtime.panelOpen) render();
+      }
+    }, 350);
+  }
+
+  const mo = new MutationObserver(scheduleSync);
+  mo.observe(document.body, { childList: true, subtree: true });
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Toggle Photoshoot Studio (Alt Mode)', () => {
+      runtime.altMode = true;
+      runtime.panelOpen = !runtime.panelOpen;
+      syncInlineImageButtons();
+      render({ focusPanel: runtime.panelOpen });
+    });
+  }
+
+  // Expose clean teardown & debug API
+  window.__GPS_CLEANUP__ = () => {
+    window.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('keyup', onKeyUp, true);
+    window.removeEventListener('paste', onWindowPaste, true);
+    window.removeEventListener('pointerdown', cancelAltSolo, true);
+    window.removeEventListener('blur', cancelAltSolo);
+    mo.disconnect();
+    clearTimeout(syncTimer);
+    clearTimeout(runtime.toastTimer);
+    for (const r of runtime.stagedRefs) URL.revokeObjectURL(r.url);
+    document.querySelectorAll('.gps-inline-pick-btn').forEach((el) => el.remove());
+    delete document.body.dataset.gpsAlt;
+    host.remove();
+    lightStyle.remove();
+  };
+
+  window.__GPS_DEBUG__ = {
+    toggleAltMode: (val) => {
+      runtime.altMode = typeof val === 'boolean' ? val : !runtime.altMode;
+      if (runtime.altMode) syncInlineImageButtons();
+      else runtime.panelOpen = false;
+      render();
+    },
+    setPanelOpen: (open, tab) => {
+      runtime.altMode = true;
+      runtime.panelOpen = open;
+      if (tab) state.activeTab = tab;
+      syncInlineImageButtons();
+      render({ focusPanel: !!open });
+    },
+    getState: () => ({ state, runtime: { ...runtime, stagedRefsCount: runtime.stagedRefs.length, detectedCount: runtime.detectedImages.length } }),
+    cropTileTest: async (tileNum = 1) => {
+      syncInlineImageButtons();
+      const src = runtime.detectedImages.find((i) => i.id === runtime.selectedImageId);
+      if (!src) return null;
+      const f = await cropTileToFile(src.imgEl, tileNum, state.rows, state.cols, state.cropTrimPct);
+      return { name: f.name, size: f.size, type: f.type };
+    },
+  };
+
+  // Initial render (Alt Mode starts OFF, completely invisible until Alt/Option is tapped)
+  syncInlineImageButtons();
+  render();
+})();
