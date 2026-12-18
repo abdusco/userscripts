@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.4
+// @version      1.0.5
 // @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*
@@ -178,8 +178,12 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  const INVISIBLE_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
   function sanitizeFilenamePrefix(str) {
-    return String(str ?? '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '');
+    return String(str ?? '')
+      .replace(INVISIBLE_UNICODE_RE, '')
+      .replace(/[\\/:*?"<>|\x00-\x1f]/g, '');
   }
 
   function buildExportFilename(prefix, index1Based, ext = '.jpg') {
@@ -188,6 +192,25 @@
     if (!cleanPrefix) return `${num}${ext}`;
     const sep = /[\s._-]$/.test(cleanPrefix) ? '' : '_';
     return `${cleanPrefix}${sep}${num}${ext}`;
+  }
+
+  function prefixStorageKey() {
+    return `gps_export_prefix:${location.pathname}`;
+  }
+
+  function loadSavedExportPrefix() {
+    try {
+      const saved = sessionStorage.getItem(prefixStorageKey());
+      return saved === null ? null : saved;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveExportPrefix(val) {
+    try {
+      sessionStorage.setItem(prefixStorageKey(), String(val ?? ''));
+    } catch (_) {}
   }
 
   function tilePositionLabel(tileNum, rows, cols) {
@@ -296,10 +319,11 @@
 
     getChatTitle() {
       const title = document.title
+        .replace(INVISIBLE_UNICODE_RE, '')
         .replace(/\s*[-–|]\s*Google Gemini\s*$/i, '')
         .replace(/^Google Gemini$/i, '')
         .trim();
-      return title || 'gemini-photoshoot';
+      return title || '';
     },
 
     getGeneratedImages() {
@@ -768,8 +792,12 @@
     return run;
   }
 
+  function isBlobLike(val) {
+    return !!val && typeof val === 'object' && typeof val.size === 'number' && typeof val.slice === 'function';
+  }
+
   async function measureBlobDimensions(blob) {
-    if (!(blob instanceof Blob)) return null;
+    if (!isBlobLike(blob)) return null;
     try {
       if (typeof createImageBitmap === 'function') {
         const bmp = await createImageBitmap(blob);
@@ -779,6 +807,83 @@
       }
     } catch (_) {}
     return null;
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error || new Error('Failed reading image blob.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function gmDownloadPromise(url, name) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(() => done(new Error('GM_download timed out')), 15000);
+      try {
+        GM_download({
+          url,
+          name,
+          saveAs: false,
+          onload: () => done(),
+          onerror: (e) => done(new Error(e?.details || e?.error || 'GM_download failed')),
+          ontimeout: () => done(new Error('GM_download timed out')),
+        });
+      } catch (err) {
+        done(err);
+      }
+    });
+  }
+
+  async function saveBlobToDisk(blob, filename, mimeType) {
+    const cleanBlob = isBlobLike(blob) ? blob : new Blob([blob], { type: mimeType || 'image/jpeg' });
+    const blobUrl = URL.createObjectURL(cleanBlob);
+    // Keep blob URL alive long enough for the browser download manager to finish reading it
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(blobUrl);
+      } catch (_) {}
+    }, 60000);
+
+    // 1. Prefer GM_download (extension chrome.downloads API): never blocked by
+    //    Chrome's per-origin / opaque-iframe multi-download limiter and always
+    //    honors the exact filename.
+    if (typeof GM_download === 'function') {
+      try {
+        await gmDownloadPromise(blobUrl, filename);
+        return;
+      } catch (_) {
+        // Some MV3 extension workers cannot fetch a page-origin blob: URL;
+        // retry GM_download with a self-contained data: URL.
+        try {
+          const dataUrl = await blobToDataUrl(cleanBlob);
+          await gmDownloadPromise(dataUrl, filename);
+          return;
+        } catch (_) {
+          // Fall through to main-document <a download>
+        }
+      }
+    }
+
+    // 2. Fallback: same-origin main-document <a download> (real gemini.google.com
+    //    origin, NOT Gemini's opaque-origin data: sandboxed iframe which Chrome
+    //    blocks after the 1st download).
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   }
 
   async function downloadFullSizeViaNative(item, filename, opts = {}) {
@@ -805,13 +910,13 @@
         resolveCapture = resolve;
       });
 
-      const interceptor = async function (blob, origFileName, mimeType, ...rest) {
+      const interceptor = async function (blob, origFileName, mimeType) {
         // Restore immediately so only this triggered download is intercepted
         if (hooked && safeDl.download === interceptor) {
           safeDl.download = origDownload;
           hooked = false;
         }
-        const effectiveMime = (blob instanceof Blob && blob.type) || mimeType || 'image/jpeg';
+        const effectiveMime = (isBlobLike(blob) && blob.type) || mimeType || 'image/jpeg';
         const finalName = normalizeFilenameForMime(filename, effectiveMime);
         const dims = await measureBlobDimensions(blob);
         if (dims && item.id) {
@@ -819,7 +924,10 @@
         }
         try {
           if (!opts.dryRun) {
-            await origDownload.call(this, blob, finalName, effectiveMime, ...rest);
+            // Save directly via GM_download / main-document <a download> instead of
+            // Gemini's origDownload, which runs inside an opaque data: sandboxed
+            // iframe that Chrome blocks after the first file in batch downloads.
+            await saveBlobToDisk(blob, finalName, effectiveMime);
           }
           capturedResult = {
             filename: finalName,
@@ -1026,7 +1134,8 @@
       current: 0,
       total: 0,
     },
-    exportPrefix: null,
+    exportPrefix: loadSavedExportPrefix(),
+    exportPrefixCustom: loadSavedExportPrefix() !== null,
     queue: {
       running: false,
       paused: false,
@@ -1927,8 +2036,13 @@
       runtime.selectedTiles = [];
     }
 
-    if (runtime.exportPrefix === null) {
-      runtime.exportPrefix = sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
+    if (!runtime.exportPrefixCustom) {
+      const detectedTitle = sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
+      if (detectedTitle) {
+        runtime.exportPrefix = detectedTitle;
+      } else if (runtime.exportPrefix === null) {
+        runtime.exportPrefix = '';
+      }
     }
 
     // Attach lightweight inline trigger on each generated image container
@@ -2189,12 +2303,21 @@
     }
   }
 
+  function getActiveExportPrefix() {
+    const liveInput = shadow.querySelector('[data-focus-id="export-prefix"]');
+    if (liveInput) {
+      runtime.exportPrefix = liveInput.value;
+      return liveInput.value;
+    }
+    return runtime.exportPrefix ?? sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
+  }
+
   async function downloadSelectedExports() {
     if (runtime.downloading.active) return;
     const chosen = runtime.detectedImages.filter((i) => runtime.selectedExports.has(i.id));
     if (!chosen.length) return showToast('Select at least one image to download.', 'error');
 
-    const prefix = runtime.exportPrefix ?? GeminiDOM.getChatTitle();
+    const prefix = getActiveExportPrefix();
     let ok = 0;
 
     runtime.downloading = { active: true, current: 0, total: chosen.length };
@@ -3041,21 +3164,37 @@
           )
         ),
 
-        h(
-          'div',
-          { class: 'row' },
-          h('span', { class: 'hint' }, 'Filename prefix:'),
-          h('input', {
-            type: 'text',
-            value: runtime.exportPrefix ?? sanitizeFilenamePrefix(GeminiDOM.getChatTitle()),
-            placeholder: 'e.g. MyShoot_',
-            dataset: { focusId: 'export-prefix' },
-            style: { flex: '1', padding: '5px 8px' },
-            onInput: (e) => {
-              runtime.exportPrefix = e.target.value;
-            },
-          })
-        ),
+        (() => {
+          const curPrefix = runtime.exportPrefix ?? sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
+          const previewEl = h(
+            'div',
+            { class: 'hint', style: { fontSize: '11px', marginTop: '-2px' } },
+            `Saves as: ${buildExportFilename(curPrefix, 1, '.jpg')}, ${buildExportFilename(curPrefix, 2, '.jpg')}…`
+          );
+          const onPrefixChange = (e) => {
+            runtime.exportPrefix = e.target.value;
+            runtime.exportPrefixCustom = true;
+            saveExportPrefix(runtime.exportPrefix);
+            previewEl.textContent = `Saves as: ${buildExportFilename(runtime.exportPrefix, 1, '.jpg')}, ${buildExportFilename(runtime.exportPrefix, 2, '.jpg')}…`;
+          };
+          return [
+            h(
+              'div',
+              { class: 'row' },
+              h('span', { class: 'hint' }, 'Filename prefix:'),
+              h('input', {
+                type: 'text',
+                value: curPrefix,
+                placeholder: 'e.g. MyShoot_',
+                dataset: { focusId: 'export-prefix' },
+                style: { flex: '1', padding: '5px 8px' },
+                onInput: onPrefixChange,
+                onChange: onPrefixChange,
+              })
+            ),
+            previewEl,
+          ];
+        })(),
 
         h(
           'div',
@@ -3171,7 +3310,7 @@
                       onClick: async (e) => {
                         e.stopPropagation();
                         if (runtime.downloading.active) return;
-                        const prefix = runtime.exportPrefix ?? GeminiDOM.getChatTitle();
+                        const prefix = getActiveExportPrefix();
                         const filename = buildExportFilename(prefix, idx + 1, '.jpg');
                         runtime.downloading = { active: true, current: 1, total: 1 };
                         render();
@@ -3513,7 +3652,9 @@
         runtime.selectedTiles = [];
         runtime.selectedExports.clear();
         runtime.fullDimsById.clear();
-        runtime.exportPrefix = null;
+        const savedForRoute = loadSavedExportPrefix();
+        runtime.exportPrefix = savedForRoute;
+        runtime.exportPrefixCustom = savedForRoute !== null;
       }
 
       const imgs = GeminiDOM.getGeneratedImages();
