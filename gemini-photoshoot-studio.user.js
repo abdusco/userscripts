@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.2
+// @version      1.0.3
 // @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*
@@ -9,6 +9,7 @@
 // @grant        GM_setValue
 // @grant        GM_download
 // @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -598,7 +599,340 @@
     return new File([blob], `tile-${tileNum}-r${r + 1}c${c + 1}.png`, { type: 'image/png' });
   }
 
-  async function downloadImageItem(item, filename) {
+  const MIME_TO_EXT = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/avif': '.avif',
+    'image/gif': '.gif',
+  };
+
+  function getPageWindow() {
+    try {
+      if (typeof unsafeWindow !== 'undefined' && unsafeWindow) return unsafeWindow;
+    } catch (_) {}
+    return window;
+  }
+
+  function normalizeFilenameForMime(filename, mimeType) {
+    const cleanMime = String(mimeType || '').split(';', 1)[0].trim().toLowerCase();
+    const ext = MIME_TO_EXT[cleanMime];
+    if (!ext) return filename;
+    if (/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i.test(filename)) {
+      return filename.replace(/\.(?:jpe?g|png|webp|avif|gif|bmp)$/i, ext);
+    }
+    return `${filename}${ext}`;
+  }
+
+  function readGeminiSnackbarText() {
+    const els = document.querySelectorAll(
+      'mat-snack-bar-container .mdc-snackbar__label, mat-snack-bar-container, [role="status"] .mdc-snackbar__label'
+    );
+    for (let i = els.length - 1; i >= 0; i--) {
+      const txt = els[i].textContent?.trim();
+      if (txt) return txt;
+    }
+    return '';
+  }
+
+  function closeOpenCdkMenu() {
+    const backdrop = document.querySelector('.cdk-overlay-container .cdk-overlay-backdrop');
+    if (backdrop) {
+      backdrop.click();
+      return;
+    }
+    const panel = document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel');
+    if (panel) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+  }
+
+  function findDirectDownloadButton(genEl) {
+    if (!genEl) return null;
+    const selectors = [
+      'download-generated-image-button button',
+      'button[data-test-id="download-generated-image-button"]',
+      'button[aria-label*="Download full size" i]',
+      'button[aria-label*="Download image" i]',
+    ];
+    for (const sel of selectors) {
+      const btn = genEl.querySelector(sel);
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  function findOverflowMenuButton(genEl) {
+    if (!genEl) return null;
+    const selectors = [
+      'generated-image-overflow-menu button[aria-haspopup="menu"]',
+      'generated-image-overflow-menu button[aria-label*="More" i]',
+      'generated-image-overflow-menu button',
+      'button.mat-mdc-menu-trigger[aria-label*="More" i]',
+    ];
+    for (const sel of selectors) {
+      const btn = genEl.querySelector(sel);
+      if (btn) return btn;
+    }
+    for (const btn of genEl.querySelectorAll('button')) {
+      const icon = btn.querySelector('mat-icon');
+      const name = icon?.getAttribute('fonticon') || icon?.getAttribute('data-mat-icon-name') || icon?.textContent?.trim();
+      if (name === 'more_horiz' || name === 'more_vert') return btn;
+    }
+    return null;
+  }
+
+  function findOpenMenuDownloadItem() {
+    const panels = document.querySelectorAll('.cdk-overlay-container .mat-mdc-menu-panel');
+    for (let i = panels.length - 1; i >= 0; i--) {
+      const items = panels[i].querySelectorAll('button[role="menuitem"], [role="menuitem"]');
+      for (const el of items) {
+        const icon = el.querySelector('mat-icon');
+        const iconName =
+          icon?.getAttribute('fonticon') ||
+          icon?.getAttribute('data-mat-icon-name') ||
+          icon?.textContent?.trim();
+        if (iconName === 'download') return el;
+        const txt = el.textContent?.trim().toLowerCase() || '';
+        if (txt === 'download' || txt === 'download full size') return el;
+      }
+    }
+    return null;
+  }
+
+  async function waitUntilEnabled(btn, timeoutMs = 8000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!btn.isConnected) return false;
+      if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') return true;
+      await sleep(60);
+    }
+    return !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+  }
+
+  async function triggerNativeDownloadClick(genEl) {
+    // 1. Direct download button (legacy / non-overflow layout)
+    const directBtn = findDirectDownloadButton(genEl);
+    if (directBtn) {
+      const ready = await waitUntilEnabled(directBtn, 8000);
+      if (!ready) throw new Error('Gemini download button is busy.');
+      directBtn.click();
+      return true;
+    }
+
+    // 2. Overflow ("More options") menu -> "Download" item (current luminous layout)
+    const moreBtn = findOverflowMenuButton(genEl);
+    if (!moreBtn) return false;
+
+    if (document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel')) {
+      closeOpenCdkMenu();
+      await sleep(120);
+    }
+
+    moreBtn.click();
+
+    let dlItem = null;
+    const menuDeadline = Date.now() + 2500;
+    while (Date.now() < menuDeadline) {
+      dlItem = findOpenMenuDownloadItem();
+      if (dlItem) break;
+      await sleep(40);
+    }
+    if (!dlItem) {
+      closeOpenCdkMenu();
+      throw new Error('Could not find Download item in Gemini image menu.');
+    }
+
+    const ready = await waitUntilEnabled(dlItem, 8000);
+    if (!ready) {
+      closeOpenCdkMenu();
+      throw new Error('Gemini Download menu item stayed disabled.');
+    }
+
+    dlItem.click();
+    return true;
+  }
+
+  // Serialize native full-size downloads because Gemini's internal downloader
+  // ignores concurrent download requests while one is in-flight.
+  let nativeDownloadChain = Promise.resolve();
+
+  function enqueueNativeDownload(taskFn) {
+    const run = nativeDownloadChain.then(taskFn, taskFn);
+    nativeDownloadChain = run.catch(() => {});
+    return run;
+  }
+
+  async function measureBlobDimensions(blob) {
+    if (!(blob instanceof Blob)) return null;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        const dims = { width: bmp.width, height: bmp.height };
+        bmp.close();
+        return dims;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function downloadFullSizeViaNative(item, filename, opts = {}) {
+    const genEl =
+      (item.generatedEl && item.generatedEl.isConnected ? item.generatedEl : null) ||
+      item.imgEl?.closest('generated-image') ||
+      item.imgEl?.closest('single-image');
+    if (!genEl) return null;
+
+    if (!findDirectDownloadButton(genEl) && !findOverflowMenuButton(genEl)) {
+      return null;
+    }
+
+    return enqueueNativeDownload(async () => {
+      const pageWin = getPageWindow();
+      const safeDl = pageWin?.SafeDownloader;
+      const origDownload = typeof safeDl?.download === 'function' ? safeDl.download : null;
+
+      let hooked = false;
+      let capturedResult = null;
+      let captureError = null;
+      let resolveCapture = null;
+      const capturePromise = new Promise((resolve) => {
+        resolveCapture = resolve;
+      });
+
+      const interceptor = async function (blob, origFileName, mimeType, ...rest) {
+        // Restore immediately so only this triggered download is intercepted
+        if (hooked && safeDl.download === interceptor) {
+          safeDl.download = origDownload;
+          hooked = false;
+        }
+        const effectiveMime = (blob instanceof Blob && blob.type) || mimeType || 'image/jpeg';
+        const finalName = normalizeFilenameForMime(filename, effectiveMime);
+        const dims = await measureBlobDimensions(blob);
+        if (dims && item.id) {
+          runtime.fullDimsById.set(item.id, dims);
+        }
+        try {
+          if (!opts.dryRun) {
+            await origDownload.call(this, blob, finalName, effectiveMime, ...rest);
+          }
+          capturedResult = {
+            filename: finalName,
+            origFileName,
+            width: dims?.width || null,
+            height: dims?.height || null,
+            size: blob?.size || 0,
+            mimeType: effectiveMime,
+            fullSize: true,
+          };
+        } catch (err) {
+          captureError = err;
+        } finally {
+          resolveCapture?.();
+        }
+      };
+
+      if (origDownload) {
+        try {
+          safeDl.download = interceptor;
+          hooked = safeDl.download === interceptor;
+        } catch (_) {
+          hooked = false;
+        }
+      }
+
+      const prevSnack = readGeminiSnackbarText();
+      try {
+        const triggered = await triggerNativeDownloadClick(genEl);
+        if (!triggered) return null;
+
+        if (hooked) {
+          const startedAt = Date.now();
+          const timeoutMs = 35000;
+          await new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (err) => {
+              if (settled) return;
+              settled = true;
+              clearInterval(pollTimer);
+              clearTimeout(deadlineTimer);
+              if (err) reject(err);
+              else resolve();
+            };
+
+            capturePromise.then(() => finish());
+
+            const pollTimer = setInterval(() => {
+              if (Date.now() - startedAt < 700) return;
+              const snack = readGeminiSnackbarText();
+              if (snack && snack !== prevSnack && /couldn['’]?t download|could not download|failed to download/i.test(snack)) {
+                finish(new Error(snack));
+              }
+            }, 250);
+
+            const deadlineTimer = setTimeout(() => {
+              finish(new Error('Timed out waiting for Gemini full-size download.'));
+            }, timeoutMs);
+          });
+
+          if (captureError) throw captureError;
+          // Give Gemini's RxJS finalize() a moment to clear its in-flight download lock
+          await sleep(280);
+          return capturedResult;
+        }
+
+        // Fallback if SafeDownloader couldn't be hooked: native download still runs
+        // at full resolution (using Gemini's default filename); wait for snackbar completion.
+        const waitDeadline = Date.now() + 30000;
+        let sawDownloading = false;
+        while (Date.now() < waitDeadline) {
+          await sleep(250);
+          const snack = readGeminiSnackbarText();
+          if (!snack || snack === prevSnack) continue;
+          if (/downloading/i.test(snack)) {
+            sawDownloading = true;
+            continue;
+          }
+          if (/couldn['’]?t download|could not download|failed to download/i.test(snack)) {
+            throw new Error(snack);
+          }
+          if (/image downloaded|downloaded/i.test(snack)) {
+            await sleep(300);
+            return {
+              filename: null,
+              width: null,
+              height: null,
+              size: 0,
+              fullSize: true,
+              usedDefaultName: true,
+            };
+          }
+          if (sawDownloading) break;
+        }
+        await sleep(300);
+        return {
+          filename: null,
+          width: null,
+          height: null,
+          size: 0,
+          fullSize: true,
+          usedDefaultName: true,
+        };
+      } finally {
+        if (hooked && safeDl && safeDl.download === interceptor) {
+          try {
+            safeDl.download = origDownload;
+          } catch (_) {}
+        }
+        if (document.querySelector('.cdk-overlay-container .mat-mdc-menu-panel')) {
+          closeOpenCdkMenu();
+        }
+      }
+    });
+  }
+
+  async function downloadImageFallback(item, filename) {
     const src = item.imgEl?.src || item.src;
     if (!src) throw new Error('Missing image source.');
 
@@ -611,7 +945,12 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      return;
+      return {
+        filename,
+        width: item.naturalWidth || null,
+        height: item.naturalHeight || null,
+        fullSize: false,
+      };
     }
 
     // Fallback for remote URLs: GM_download or canvas export
@@ -624,7 +963,12 @@
           onerror: (err) => reject(new Error(err?.error || 'GM_download failed')),
         });
       });
-      return;
+      return {
+        filename,
+        width: item.naturalWidth || null,
+        height: item.naturalHeight || null,
+        fullSize: false,
+      };
     }
 
     const img = item.imgEl;
@@ -641,6 +985,22 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return {
+      filename,
+      width: img.naturalWidth || null,
+      height: img.naturalHeight || null,
+      fullSize: false,
+    };
+  }
+
+  async function downloadImageItem(item, filename, opts = {}) {
+    // Gemini renders downscaled preview blobs (e.g. 864x1152) in the chat DOM and
+    // fetches/upsamples the full-size image (e.g. 1728x2304) only through its native
+    // download action. Always prefer Gemini's native full-size pipeline when available.
+    const nativeRes = await downloadFullSizeViaNative(item, filename, opts);
+    if (nativeRes) return nativeRes;
+
+    return downloadImageFallback(item, filename);
   }
 
   // ---------------------------------------------------------------------------
@@ -656,6 +1016,12 @@
     selectedImageId: null,
     selectedTiles: [], // ordered array of 1-based tile numbers
     selectedExports: new Set(),
+    fullDimsById: new Map(),
+    downloading: {
+      active: false,
+      current: 0,
+      total: 0,
+    },
     exportPrefix: '',
     queue: {
       running: false,
@@ -1820,6 +2186,7 @@
   }
 
   async function downloadSelectedExports() {
+    if (runtime.downloading.active) return;
     const chosen = runtime.detectedImages.filter((i) => runtime.selectedExports.has(i.id));
     if (!chosen.length) return showToast('Select at least one image to download.', 'error');
 
@@ -1827,27 +2194,41 @@
     let ok = 0;
     const usedNames = new Map();
 
-    for (let i = 0; i < chosen.length; i++) {
-      const item = chosen[i];
-      const baseTag = item.tileNum
-        ? `tile-${item.tileNum}`
-        : item.isGrid
-        ? `grid-t${item.turnIdx}`
-        : `shot-t${item.turnIdx}`;
-      const count = (usedNames.get(baseTag) || 0) + 1;
-      usedNames.set(baseTag, count);
-      const suffix = count > 1 ? `-${count}` : '';
-      const filename = `${prefix}-${baseTag}${suffix}.png`;
+    runtime.downloading = { active: true, current: 0, total: chosen.length };
+    render();
 
-      try {
-        await downloadImageItem(item, filename);
-        ok++;
-        if (i < chosen.length - 1) await sleep(320);
-      } catch (err) {
-        showToast(`Failed downloading ${filename}: ${err.message}`, 'error');
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        const item = chosen[i];
+        const baseTag = item.tileNum
+          ? `tile-${item.tileNum}`
+          : item.isGrid
+          ? `grid-t${item.turnIdx}`
+          : `shot-t${item.turnIdx}`;
+        const count = (usedNames.get(baseTag) || 0) + 1;
+        usedNames.set(baseTag, count);
+        const suffix = count > 1 ? `-${count}` : '';
+        const filename = `${prefix}-${baseTag}${suffix}.jpg`;
+
+        runtime.downloading.current = i + 1;
+        render();
+        showToast(`Downloading full size (${i + 1}/${chosen.length})...`, 'info', 10000);
+
+        try {
+          await downloadImageItem(item, filename);
+          ok++;
+          render();
+          if (i < chosen.length - 1) await sleep(200);
+        } catch (err) {
+          showToast(`Failed downloading ${filename}: ${err.message}`, 'error', 4000);
+        }
       }
+    } finally {
+      runtime.downloading = { active: false, current: 0, total: 0 };
+      render();
     }
-    showToast(`Downloaded ${ok}/${chosen.length} image${ok === 1 ? '' : 's'}.`, 'success');
+
+    showToast(`Downloaded ${ok}/${chosen.length} full-size image${ok === 1 ? '' : 's'}.`, ok === chosen.length ? 'success' : 'info');
   }
 
   // ---------------------------------------------------------------------------
@@ -2729,11 +3110,13 @@
             {
               type: 'button',
               class: 'btn btn-primary btn-sm',
-              disabled: !checkedCount,
+              disabled: !checkedCount || runtime.downloading.active,
               onClick: downloadSelectedExports,
             },
             ICONS.download(),
-            `Download (${checkedCount})`
+            runtime.downloading.active
+              ? `Downloading ${runtime.downloading.current}/${runtime.downloading.total}…`
+              : `Download (${checkedCount})`
           )
         )
       ),
@@ -2768,23 +3151,45 @@
                     'div',
                     { style: { minWidth: '0' } },
                     h('div', { class: 'export-label' }, `T${item.turnIdx} · ${item.label}`),
-                    h('div', { class: 'export-dims' }, `${item.naturalWidth}×${item.naturalHeight}`)
+                    (() => {
+                      const full = runtime.fullDimsById.get(item.id);
+                      return h(
+                        'div',
+                        {
+                          class: 'export-dims',
+                          title: full
+                            ? `Full size: ${full.width}×${full.height}`
+                            : `Chat preview: ${item.naturalWidth}×${item.naturalHeight} (downloads full size)`,
+                        },
+                        full ? `${full.width}×${full.height}` : `${item.naturalWidth}×${item.naturalHeight} · full on DL`
+                      );
+                    })()
                   ),
                   h(
                     'button',
                     {
                       type: 'button',
                       class: 'icon-btn',
-                      title: 'Download this image',
+                      title: 'Download full-size image',
+                      disabled: runtime.downloading.active,
                       onClick: async (e) => {
                         e.stopPropagation();
+                        if (runtime.downloading.active) return;
                         const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
                         const tag = item.tileNum ? `tile-${item.tileNum}` : item.isGrid ? `grid-t${item.turnIdx}` : `shot-t${item.turnIdx}`;
+                        runtime.downloading = { active: true, current: 1, total: 1 };
+                        render();
+                        showToast('Downloading full-size image...', 'info', 10000);
                         try {
-                          await downloadImageItem(item, `${prefix}-${tag}.png`);
-                          showToast(`Downloaded ${prefix}-${tag}.png`, 'success', 2000);
+                          const res = await downloadImageItem(item, `${prefix}-${tag}.jpg`);
+                          const dimsTxt = res?.width && res?.height ? ` (${res.width}×${res.height})` : '';
+                          const nameTxt = res?.filename || `${prefix}-${tag}`;
+                          showToast(`Downloaded ${nameTxt}${dimsTxt}`, 'success', 2800);
                         } catch (err) {
-                          showToast(err.message, 'error');
+                          showToast(err.message, 'error', 4000);
+                        } finally {
+                          runtime.downloading = { active: false, current: 0, total: 0 };
+                          render();
                         }
                       },
                     },
@@ -3111,6 +3516,7 @@
         runtime.selectedImageId = null;
         runtime.selectedTiles = [];
         runtime.selectedExports.clear();
+        runtime.fullDimsById.clear();
         runtime.exportPrefix = '';
       }
 
@@ -3174,6 +3580,14 @@
       if (!src) return null;
       const f = await cropTileToFile(src.imgEl, tileNum, state.rows, state.cols, state.cropTrimPct);
       return { name: f.name, size: f.size, type: f.type };
+    },
+    downloadImageTest: async (idx = 0, { dryRun = true } = {}) => {
+      syncInlineImageButtons();
+      const item = runtime.detectedImages[idx];
+      if (!item) return null;
+      const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
+      const tag = item.tileNum ? `tile-${item.tileNum}` : item.isGrid ? `grid-t${item.turnIdx}` : `shot-t${item.turnIdx}`;
+      return downloadImageItem(item, `${prefix}-${tag}.jpg`, { dryRun });
     },
   };
 
