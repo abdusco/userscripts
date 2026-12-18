@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.3
+// @version      1.0.4
 // @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*
@@ -178,12 +178,16 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  function slugify(str) {
-    return (str || 'gemini-photoshoot')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 48) || 'gemini-photoshoot';
+  function sanitizeFilenamePrefix(str) {
+    return String(str ?? '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '');
+  }
+
+  function buildExportFilename(prefix, index1Based, ext = '.jpg') {
+    const num = String(index1Based).padStart(3, '0');
+    const cleanPrefix = sanitizeFilenamePrefix(prefix);
+    if (!cleanPrefix) return `${num}${ext}`;
+    const sep = /[\s._-]$/.test(cleanPrefix) ? '' : '_';
+    return `${cleanPrefix}${sep}${num}${ext}`;
   }
 
   function tilePositionLabel(tileNum, rows, cols) {
@@ -1022,7 +1026,7 @@
       current: 0,
       total: 0,
     },
-    exportPrefix: '',
+    exportPrefix: null,
     queue: {
       running: false,
       paused: false,
@@ -1923,8 +1927,8 @@
       runtime.selectedTiles = [];
     }
 
-    if (!runtime.exportPrefix) {
-      runtime.exportPrefix = slugify(GeminiDOM.getChatTitle());
+    if (runtime.exportPrefix === null) {
+      runtime.exportPrefix = sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
     }
 
     // Attach lightweight inline trigger on each generated image container
@@ -2190,9 +2194,8 @@
     const chosen = runtime.detectedImages.filter((i) => runtime.selectedExports.has(i.id));
     if (!chosen.length) return showToast('Select at least one image to download.', 'error');
 
-    const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
+    const prefix = runtime.exportPrefix ?? GeminiDOM.getChatTitle();
     let ok = 0;
-    const usedNames = new Map();
 
     runtime.downloading = { active: true, current: 0, total: chosen.length };
     render();
@@ -2200,15 +2203,7 @@
     try {
       for (let i = 0; i < chosen.length; i++) {
         const item = chosen[i];
-        const baseTag = item.tileNum
-          ? `tile-${item.tileNum}`
-          : item.isGrid
-          ? `grid-t${item.turnIdx}`
-          : `shot-t${item.turnIdx}`;
-        const count = (usedNames.get(baseTag) || 0) + 1;
-        usedNames.set(baseTag, count);
-        const suffix = count > 1 ? `-${count}` : '';
-        const filename = `${prefix}-${baseTag}${suffix}.jpg`;
+        const filename = buildExportFilename(prefix, i + 1, '.jpg');
 
         runtime.downloading.current = i + 1;
         render();
@@ -3052,7 +3047,8 @@
           h('span', { class: 'hint' }, 'Filename prefix:'),
           h('input', {
             type: 'text',
-            value: runtime.exportPrefix || slugify(GeminiDOM.getChatTitle()),
+            value: runtime.exportPrefix ?? sanitizeFilenamePrefix(GeminiDOM.getChatTitle()),
+            placeholder: 'e.g. MyShoot_',
             dataset: { focusId: 'export-prefix' },
             style: { flex: '1', padding: '5px 8px' },
             onInput: (e) => {
@@ -3125,7 +3121,7 @@
         ? h(
             'div',
             { class: 'export-grid' },
-            images.map((item) => {
+            images.map((item, idx) => {
               const checked = runtime.selectedExports.has(item.id);
               return h(
                 'div',
@@ -3175,15 +3171,15 @@
                       onClick: async (e) => {
                         e.stopPropagation();
                         if (runtime.downloading.active) return;
-                        const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
-                        const tag = item.tileNum ? `tile-${item.tileNum}` : item.isGrid ? `grid-t${item.turnIdx}` : `shot-t${item.turnIdx}`;
+                        const prefix = runtime.exportPrefix ?? GeminiDOM.getChatTitle();
+                        const filename = buildExportFilename(prefix, idx + 1, '.jpg');
                         runtime.downloading = { active: true, current: 1, total: 1 };
                         render();
                         showToast('Downloading full-size image...', 'info', 10000);
                         try {
-                          const res = await downloadImageItem(item, `${prefix}-${tag}.jpg`);
+                          const res = await downloadImageItem(item, filename);
                           const dimsTxt = res?.width && res?.height ? ` (${res.width}×${res.height})` : '';
-                          const nameTxt = res?.filename || `${prefix}-${tag}`;
+                          const nameTxt = res?.filename || filename;
                           showToast(`Downloaded ${nameTxt}${dimsTxt}`, 'success', 2800);
                         } catch (err) {
                           showToast(err.message, 'error', 4000);
@@ -3517,7 +3513,7 @@
         runtime.selectedTiles = [];
         runtime.selectedExports.clear();
         runtime.fullDimsById.clear();
-        runtime.exportPrefix = '';
+        runtime.exportPrefix = null;
       }
 
       const imgs = GeminiDOM.getGeneratedImages();
@@ -3581,13 +3577,12 @@
       const f = await cropTileToFile(src.imgEl, tileNum, state.rows, state.cols, state.cropTrimPct);
       return { name: f.name, size: f.size, type: f.type };
     },
-    downloadImageTest: async (idx = 0, { dryRun = true } = {}) => {
+    downloadImageTest: async (idx = 0, { dryRun = true, prefix } = {}) => {
       syncInlineImageButtons();
       const item = runtime.detectedImages[idx];
       if (!item) return null;
-      const prefix = slugify(runtime.exportPrefix || GeminiDOM.getChatTitle());
-      const tag = item.tileNum ? `tile-${item.tileNum}` : item.isGrid ? `grid-t${item.turnIdx}` : `shot-t${item.turnIdx}`;
-      return downloadImageItem(item, `${prefix}-${tag}.jpg`, { dryRun });
+      const p = prefix !== undefined ? prefix : (runtime.exportPrefix ?? GeminiDOM.getChatTitle());
+      return downloadImageItem(item, buildExportFilename(p, idx + 1, '.jpg'), { dryRun });
     },
   };
 
