@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.5
+// @version      1.0.6
 // @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*
@@ -343,6 +343,12 @@
             q?.textContent?.replace(/^You said\s*/i, '').trim() ||
             '';
 
+          const rawRespId =
+            container.id ||
+            r.querySelector('[id*="message-content-id-r_"]')?.id?.match(/(r_[a-f0-9]+)/i)?.[1] ||
+            '';
+          const responseId = rawRespId ? (rawRespId.startsWith('r_') ? rawRespId : `r_${rawRespId}`) : null;
+
           const imgs = Array.from(r.querySelectorAll('generated-image img.image'));
           imgs.forEach((img, imgIdx) => {
             if (!img.src || img.naturalWidth === 0) return;
@@ -351,6 +357,7 @@
               id: `${turnIdx}-${imgIdx}-${img.src.slice(-12)}`,
               turnIdx: turnIdx + 1,
               imgIdx,
+              responseId,
               imgEl: img,
               generatedEl: img.closest('generated-image') || img.closest('single-image'),
               src: img.src,
@@ -1105,13 +1112,402 @@
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Direct Parallel Full-Size Download RPC (hNvQHb + c8o8Fe + FIFE alr=yes)
+  // ---------------------------------------------------------------------------
+  const PARALLEL_DOWNLOAD_CONCURRENCY = 4;
+  let rpcReqCounter = Math.floor(Math.random() * 900000) + 100000;
+  let rpcDescriptorCache = { convId: null, byResponse: new Map(), fetchedAt: 0 };
+  let diskSaveChain = Promise.resolve();
+
+  /**
+   * Serializes fast disk-write calls so parallel network downloads never collide
+   * when triggering GM_download or fallback <a download> saves.
+   *
+   * @param {() => Promise<any>} taskFn - Async disk-save operation to enqueue.
+   * @returns {Promise<any>} Resolves when the enqueued save completes.
+   */
+  function enqueueDiskSave(taskFn) {
+    const run = diskSaveChain.then(taskFn, taskFn);
+    diskSaveChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Reads Gemini page RPC context (XSRF token, build label, session ID, conversation ID, authuser).
+   *
+   * @returns {{ at: string, bl: string, fsid: string, convId: string, uPrefix: string, authUser: string|null } | null}
+   */
+  function getGeminiRpcContext() {
+    const pageWin = getPageWindow();
+    const wiz = pageWin?.WIZ_global_data;
+    const convMatch = location.pathname.match(/\/app\/([a-f0-9]+)/i);
+    if (!wiz?.SNlM0e || !wiz?.cfb2h || !wiz?.FdrFJe || !convMatch) return null;
+
+    const uMatch = location.pathname.match(/^(\/u\/(\d+))/);
+    return {
+      at: String(wiz.SNlM0e),
+      bl: String(wiz.cfb2h),
+      fsid: String(wiz.FdrFJe),
+      convId: `c_${convMatch[1]}`,
+      uPrefix: uMatch ? uMatch[1] : '',
+      authUser: uMatch ? uMatch[2] : null,
+    };
+  }
+
+  /**
+   * Builds a Gemini batchexecute endpoint URL for the given RPC ID.
+   *
+   * @param {{ bl: string, fsid: string, uPrefix: string }} ctx - Gemini RPC context.
+   * @param {string} rpcId - Batchexecute RPC identifier (e.g. 'hNvQHb' or 'c8o8Fe').
+   * @returns {string} Full relative batchexecute URL.
+   */
+  function buildBatchExecuteUrl(ctx, rpcId) {
+    rpcReqCounter += 100;
+    const params = new URLSearchParams({
+      rpcids: rpcId,
+      'source-path': location.pathname,
+      bl: ctx.bl,
+      'f.sid': ctx.fsid,
+      hl: 'en',
+      _reqid: String(rpcReqCounter),
+      rt: 'c',
+    });
+    return `${ctx.uPrefix}/_/BardChatUi/data/batchexecute?${params.toString()}`;
+  }
+
+  /**
+   * Extracts and JSON-parses the payload string for a given RPC ID from a batchexecute response.
+   *
+   * @param {string} text - Raw batchexecute response body.
+   * @param {string} rpcId - Target RPC identifier.
+   * @returns {any|null} Parsed RPC JSON payload or null if not found.
+   */
+  function parseBatchExecutePayload(text, rpcId) {
+    const cleaned = String(text || '').replace(/^\)\]\}'\s*/, '');
+    for (const line of cleaned.split('\n')) {
+      if (!line.startsWith('[')) continue;
+      try {
+        const frames = JSON.parse(line);
+        if (!Array.isArray(frames)) continue;
+        for (const frame of frames) {
+          if (Array.isArray(frame) && frame[0] === 'wrb.fr' && frame[1] === rpcId && typeof frame[2] === 'string') {
+            return JSON.parse(frame[2]);
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /**
+   * Calls Gemini's hNvQHb (ReadChat) RPC to collect generated-image descriptors for every turn
+   * in the active conversation so c8o8Fe downloads can run concurrently without the UI lock.
+   *
+   * @param {boolean} [forceRefresh=false] - Bypass cached descriptors for the current conversation.
+   * @returns {Promise<Map<string, Array<{ convId: string, respId: string, rcId: string, img: any[] }>>>}
+   */
+  async function fetchConversationImageDescriptors(forceRefresh = false) {
+    const ctx = getGeminiRpcContext();
+    if (!ctx) return new Map();
+
+    if (
+      !forceRefresh &&
+      rpcDescriptorCache.convId === ctx.convId &&
+      rpcDescriptorCache.byResponse.size > 0 &&
+      Date.now() - rpcDescriptorCache.fetchedAt < 60000
+    ) {
+      return rpcDescriptorCache.byResponse;
+    }
+
+    const byResponse = new Map();
+    let cursor = null;
+
+    // Fetch up to 3 pages (300 turns) if conversation is long
+    for (let page = 0; page < 3; page++) {
+      const fReq = JSON.stringify([
+        [['hNvQHb', JSON.stringify([ctx.convId, 100, cursor, 1, [0], [4], null, 1]), null, 'generic']],
+      ]);
+      const res = await fetch(buildBatchExecuteUrl(ctx, 'hNvQHb'), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+          'x-same-domain': '1',
+        },
+        body: new URLSearchParams({ 'f.req': fReq, at: ctx.at }).toString(),
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error(`ReadChat RPC failed (HTTP ${res.status})`);
+
+      const payload = parseBatchExecutePayload(await res.text(), 'hNvQHb');
+      const turns = Array.isArray(payload?.[0]) ? payload[0] : [];
+
+      for (const turn of turns) {
+        const respId = turn?.[0]?.[1];
+        if (!respId || byResponse.has(respId)) continue;
+        const cands = Array.isArray(turn?.[3]?.[0]) ? turn[3][0] : [];
+        const cand = cands.find((c) => Array.isArray(c?.[12]?.[7]?.[0]) && c[12][7][0].length > 0) || cands[0];
+        if (!cand) continue;
+
+        const rcId = cand[0];
+        const genImgs = Array.isArray(cand?.[12]?.[7]?.[0]) ? cand[12][7][0] : [];
+        const list = [];
+        for (const img of genImgs) {
+          if (Array.isArray(img) && typeof img[8] === 'string') {
+            list.push({ convId: ctx.convId, respId, rcId, img });
+          }
+        }
+        if (list.length) byResponse.set(respId, list);
+      }
+
+      const nextCursor = typeof payload?.[1] === 'string' && payload[1] ? payload[1] : null;
+      if (!nextCursor || turns.length < 100) break;
+      cursor = nextCursor;
+    }
+
+    rpcDescriptorCache = { convId: ctx.convId, byResponse, fetchedAt: Date.now() };
+    return byResponse;
+  }
+
+  /**
+   * Resolves the cached or freshly fetched hNvQHb descriptor matching a detected DOM image item.
+   *
+   * @param {object} item - Entry from runtime.detectedImages.
+   * @returns {Promise<{ convId: string, respId: string, rcId: string, img: any[] } | null>}
+   */
+  async function getImageDescriptorForItem(item) {
+    if (!item?.responseId) return null;
+    try {
+      let map = await fetchConversationImageDescriptors(false);
+      let desc = map.get(item.responseId)?.[item.imgIdx] || null;
+      if (!desc) {
+        map = await fetchConversationImageDescriptors(true);
+        desc = map.get(item.responseId)?.[item.imgIdx] || null;
+      }
+      return desc;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Builds the c8o8Fe (DownloadGeneratedImage) RPC payload from an hNvQHb image descriptor.
+   *
+   * @param {{ convId: string, respId: string, rcId: string, img: any[] }} desc - Image descriptor.
+   * @returns {any[]} Serialized RPC argument array for c8o8Fe.
+   */
+  function buildDownloadRpcPayload(desc) {
+    const { convId, respId, rcId, img } = desc;
+    const token = img?.[0]?.[3]?.[5] || null;
+    const contentUri = img?.[1]?.[0] || null;
+    const meta3 = Array.isArray(img?.[3]) ? img[3] : [];
+    const imId = img?.[8] || null;
+
+    return [
+      [
+        [null, null, null, [null, null, null, null, null, token]],
+        [contentUri, 0],
+        null,
+        [
+          meta3[0] ?? 24,
+          meta3[1] ?? '',
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          meta3[16] ? 1 : 0,
+          null,
+          meta3[18] ?? null,
+          null,
+          null,
+          null,
+          meta3[22] || null,
+        ],
+        null,
+        null,
+        null,
+        null,
+        imId,
+        null,
+      ],
+      [respId, rcId, convId, null, null],
+      1,
+      0,
+      1,
+    ];
+  }
+
+  /**
+   * Appends full-size download FIFE flags (=s0-d-I) and alr=yes / authuser query params to a FIFE URL.
+   *
+   * @param {string} rawUrl - Base FIFE URL returned by c8o8Fe.
+   * @param {string|null} authUser - Google account index (e.g. '2') or null.
+   * @returns {string} Ready-to-fetch FIFE URL.
+   */
+  function buildFullSizeFifeUrl(rawUrl, authUser) {
+    const u = new URL(rawUrl);
+    u.pathname = u.pathname.replace(/=[^/]+$/, '') + '=s0-d-I';
+    if (authUser !== null && authUser !== undefined) {
+      u.searchParams.set('authuser', String(authUser));
+    }
+    u.searchParams.set('alr', 'yes');
+    return u.toString();
+  }
+
+  /**
+   * Follows Gemini's FIFE application-level redirect (alr=yes) chain and returns the image Blob.
+   *
+   * @param {string} rawUrl - Base FIFE URL returned by c8o8Fe.
+   * @param {string|null} authUser - Google account index or null.
+   * @returns {Promise<{ blob: Blob, mimeType: string }>} Downloaded full-resolution image blob.
+   */
+  async function fetchFifeImageBlob(rawUrl, authUser) {
+    let currentUrl = buildFullSizeFifeUrl(rawUrl, authUser);
+
+    for (let hop = 0; hop < 6; hop++) {
+      const res = await fetch(currentUrl, { credentials: 'include' });
+      if (!res.ok) throw new Error(`FIFE download failed (HTTP ${res.status})`);
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.startsWith('image/') || contentType.startsWith('application/octet-stream')) {
+        const blob = await res.blob();
+        const effectiveMime = (blob.type && blob.type.startsWith('image/') ? blob.type : contentType) || 'image/jpeg';
+        return { blob, mimeType: effectiveMime };
+      }
+
+      if (contentType.startsWith('text/plain')) {
+        const nextUrl = (await res.text()).trim();
+        if (nextUrl.startsWith('https://')) {
+          currentUrl = nextUrl;
+          continue;
+        }
+      }
+
+      throw new Error(`Unexpected FIFE content-type: ${contentType || 'unknown'}`);
+    }
+
+    throw new Error('Exceeded FIFE redirect hop limit.');
+  }
+
+  /**
+   * Downloads a full-resolution upsampled image directly via Gemini's c8o8Fe RPC and FIFE chain,
+   * bypassing Gemini's client-side single-download lock so multiple downloads can run in parallel.
+   *
+   * @param {object} item - Entry from runtime.detectedImages.
+   * @param {string} filename - Desired output filename.
+   * @param {{ convId: string, respId: string, rcId: string, img: any[] }|null} descriptor - Pre-fetched image descriptor.
+   * @param {{ dryRun?: boolean }} [opts={}] - Optional execution flags.
+   * @returns {Promise<object|null>} Download result metadata or null if RPC context/descriptor unavailable.
+   */
+  async function downloadFullSizeViaRpc(item, filename, descriptor, opts = {}) {
+    const ctx = getGeminiRpcContext();
+    if (!ctx) return null;
+
+    const desc = descriptor || (await getImageDescriptorForItem(item));
+    if (!desc) return null;
+
+    const cPayload = buildDownloadRpcPayload(desc);
+    const fReq = JSON.stringify([[['c8o8Fe', JSON.stringify(cPayload), null, 'generic']]]);
+
+    const rpcRes = await fetch(buildBatchExecuteUrl(ctx, 'c8o8Fe'), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+        'x-same-domain': '1',
+      },
+      body: new URLSearchParams({ 'f.req': fReq, at: ctx.at }).toString(),
+      credentials: 'include',
+    });
+    if (!rpcRes.ok) throw new Error(`DownloadGeneratedImage RPC failed (HTTP ${rpcRes.status})`);
+
+    const parsed = parseBatchExecutePayload(await rpcRes.text(), 'c8o8Fe');
+    const downloadUrl = typeof parsed?.[0] === 'string' && parsed[0].startsWith('https://') ? parsed[0] : null;
+    if (!downloadUrl) throw new Error('DownloadGeneratedImage RPC returned no download URL.');
+
+    const { blob, mimeType } = await fetchFifeImageBlob(downloadUrl, ctx.authUser);
+    const finalName = normalizeFilenameForMime(filename, mimeType);
+    const dims = await measureBlobDimensions(blob);
+    if (dims && item.id) {
+      runtime.fullDimsById.set(item.id, dims);
+    }
+
+    if (!opts.dryRun) {
+      await enqueueDiskSave(async () => {
+        await saveBlobToDisk(blob, finalName, mimeType);
+        // Tiny stagger only when falling back to <a download> without GM_download
+        if (typeof GM_download !== 'function') await sleep(120);
+      });
+    }
+
+    return {
+      filename: finalName,
+      width: dims?.width || null,
+      height: dims?.height || null,
+      size: blob?.size || 0,
+      mimeType,
+      fullSize: true,
+      viaRpc: true,
+    };
+  }
+
+  /**
+   * Executes an async worker over an array of items with bounded concurrency.
+   *
+   * @template T, R
+   * @param {T[]} items - Input items to process.
+   * @param {number} concurrency - Maximum number of concurrent workers.
+   * @param {(item: T, index: number) => Promise<R>} worker - Async work function.
+   * @returns {Promise<R[]>} Results ordered by original item index.
+   */
+  async function runWithConcurrency(items, concurrency, worker) {
+    const results = new Array(items.length);
+    let nextIdx = 0;
+    const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIdx < items.length) {
+          const i = nextIdx++;
+          results[i] = await worker(items[i], i);
+        }
+      })
+    );
+    return results;
+  }
+
+  /**
+   * Downloads a generated image at full resolution: prefers direct parallelizable c8o8Fe RPC,
+   * falls back to Gemini's native download menu pipeline, and finally to the preview blob.
+   *
+   * @param {object} item - Entry from runtime.detectedImages.
+   * @param {string} filename - Desired output filename.
+   * @param {{ dryRun?: boolean, descriptor?: object|null }} [opts={}] - Optional execution flags.
+   * @returns {Promise<object>} Download result metadata.
+   */
   async function downloadImageItem(item, filename, opts = {}) {
-    // Gemini renders downscaled preview blobs (e.g. 864x1152) in the chat DOM and
-    // fetches/upsamples the full-size image (e.g. 1728x2304) only through its native
-    // download action. Always prefer Gemini's native full-size pipeline when available.
+    // 1. Direct c8o8Fe + FIFE RPC: full resolution (e.g. 1728x2304), parallelizable, no UI lock.
+    try {
+      const rpcRes = await downloadFullSizeViaRpc(item, filename, opts.descriptor || null, opts);
+      if (rpcRes) return rpcRes;
+    } catch (_) {
+      // Fall back cleanly to native UI download pipeline
+    }
+
+    // 2. Native Gemini menu pipeline (serialized, full resolution).
     const nativeRes = await downloadFullSizeViaNative(item, filename, opts);
     if (nativeRes) return nativeRes;
 
+    // 3. Last-resort preview blob download.
     return downloadImageFallback(item, filename);
   }
 
@@ -2312,6 +2708,11 @@
     return runtime.exportPrefix ?? sanitizeFilenamePrefix(GeminiDOM.getChatTitle());
   }
 
+  /**
+   * Downloads all selected export images at full resolution using a bounded parallel RPC pool.
+   *
+   * @returns {Promise<void>}
+   */
   async function downloadSelectedExports() {
     if (runtime.downloading.active) return;
     const chosen = runtime.detectedImages.filter((i) => runtime.selectedExports.has(i.id));
@@ -2319,34 +2720,65 @@
 
     const prefix = getActiveExportPrefix();
     let ok = 0;
+    let completed = 0;
 
     runtime.downloading = { active: true, current: 0, total: chosen.length };
     render();
+    showToast(
+      `Preparing parallel full-size download (${chosen.length} image${chosen.length === 1 ? '' : 's'})...`,
+      'info',
+      10000
+    );
 
     try {
-      for (let i = 0; i < chosen.length; i++) {
-        const item = chosen[i];
-        const filename = buildExportFilename(prefix, i + 1, '.jpg');
+      // Pre-fetch all conversation image descriptors in one ReadChat RPC
+      let descriptorMap = new Map();
+      try {
+        descriptorMap = await fetchConversationImageDescriptors(false);
+        const missingAny = chosen.some(
+          (item) => item.responseId && !descriptorMap.get(item.responseId)?.[item.imgIdx]
+        );
+        if (missingAny) {
+          descriptorMap = await fetchConversationImageDescriptors(true);
+        }
+      } catch (_) {
+        descriptorMap = new Map();
+      }
 
-        runtime.downloading.current = i + 1;
-        render();
-        showToast(`Downloading full size (${i + 1}/${chosen.length})...`, 'info', 10000);
+      const concurrency = Math.min(PARALLEL_DOWNLOAD_CONCURRENCY, chosen.length);
+      showToast(
+        `Downloading ${chosen.length} image${chosen.length === 1 ? '' : 's'} (${concurrency}× parallel)...`,
+        'info',
+        15000
+      );
+
+      await runWithConcurrency(chosen, concurrency, async (item, i) => {
+        const filename = buildExportFilename(prefix, i + 1, '.jpg');
+        const descriptor = item.responseId ? descriptorMap.get(item.responseId)?.[item.imgIdx] || null : null;
 
         try {
-          await downloadImageItem(item, filename);
+          await downloadImageItem(item, filename, { descriptor });
           ok++;
-          render();
-          if (i < chosen.length - 1) await sleep(200);
         } catch (err) {
           showToast(`Failed downloading ${filename}: ${err.message}`, 'error', 4000);
+        } finally {
+          completed++;
+          runtime.downloading.current = completed;
+          render();
+          if (completed < chosen.length) {
+            showToast(`Downloaded ${completed}/${chosen.length} full-size images...`, 'info', 10000);
+          }
         }
-      }
+      });
     } finally {
       runtime.downloading = { active: false, current: 0, total: 0 };
       render();
     }
 
-    showToast(`Downloaded ${ok}/${chosen.length} full-size image${ok === 1 ? '' : 's'}.`, ok === chosen.length ? 'success' : 'info');
+    showToast(
+      `Downloaded ${ok}/${chosen.length} full-size image${ok === 1 ? '' : 's'}.`,
+      ok === chosen.length ? 'success' : 'info'
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3652,6 +4084,7 @@
         runtime.selectedTiles = [];
         runtime.selectedExports.clear();
         runtime.fullDimsById.clear();
+        rpcDescriptorCache = { convId: null, byResponse: new Map(), fetchedAt: 0 };
         const savedForRoute = loadSavedExportPrefix();
         runtime.exportPrefix = savedForRoute;
         runtime.exportPrefixCustom = savedForRoute !== null;
@@ -3724,6 +4157,24 @@
       if (!item) return null;
       const p = prefix !== undefined ? prefix : (runtime.exportPrefix ?? GeminiDOM.getChatTitle());
       return downloadImageItem(item, buildExportFilename(p, idx + 1, '.jpg'), { dryRun });
+    },
+    downloadBatchTest: async (indices = [0, 1, 2, 3], { dryRun = true, concurrency = PARALLEL_DOWNLOAD_CONCURRENCY } = {}) => {
+      syncInlineImageButtons();
+      const map = await fetchConversationImageDescriptors(true);
+      const chosen = indices.map((idx) => runtime.detectedImages[idx]).filter(Boolean);
+      const t0 = performance.now();
+      const results = await runWithConcurrency(chosen, concurrency, async (item, i) => {
+        const s0 = performance.now();
+        const descriptor = item.responseId ? map.get(item.responseId)?.[item.imgIdx] || null : null;
+        const res = await downloadImageItem(item, buildExportFilename('test_', i + 1, '.jpg'), { dryRun, descriptor });
+        return { ...res, ms: Math.round(performance.now() - s0), turnIdx: item.turnIdx, imgIdx: item.imgIdx };
+      });
+      return {
+        wallMs: Math.round(performance.now() - t0),
+        sumMs: results.reduce((a, b) => a + (b?.ms || 0), 0),
+        count: results.length,
+        results,
+      };
     },
   };
 
