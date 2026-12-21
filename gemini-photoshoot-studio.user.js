@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.6
-// @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (text-ref & crop-upload), sequential upscale queue, and batch downloader for Gemini. Toggle via Alt/Option.
+// @version      1.0.7
+// @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (parallel batch & crop-upload), upscale queue, and parallel full-size batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*
 // @grant        GM_getValue
@@ -31,6 +31,9 @@
   const DEFAULT_TILE_TEXT_PROMPT =
     'Generate tile {tile} as a separate image. Same framing, same zoom.';
 
+  const DEFAULT_TILE_BATCH_PROMPT =
+    'Generate tiles {tiles} as individual images. Same framing, same zoom.';
+
   const DEFAULT_TILE_CROP_PROMPT =
     'Generate this cropped tile as a single high-resolution standalone photograph. ' +
     'Same framing, same zoom, preserving exact subject, outfit, pose, and lighting.';
@@ -47,6 +50,7 @@
       aspect: '3:4',
       mainPrompt: DEFAULT_MAIN_PROMPT,
       tileTextPrompt: DEFAULT_TILE_TEXT_PROMPT,
+      tileBatchPrompt: DEFAULT_TILE_BATCH_PROMPT,
       tileCropPrompt: DEFAULT_TILE_CROP_PROMPT,
     },
     {
@@ -60,6 +64,7 @@
         'Make a {grid} grid of tiles in {aspect} aspect ratio with clean thin borders. ' +
         'Showcase 4 distinct flattering poses, natural candid expressions, and varied medium to close-up framings in the exact same outfit and environment.',
       tileTextPrompt: DEFAULT_TILE_TEXT_PROMPT,
+      tileBatchPrompt: DEFAULT_TILE_BATCH_PROMPT,
       tileCropPrompt: DEFAULT_TILE_CROP_PROMPT,
     },
   ];
@@ -88,9 +93,11 @@
       aspect: s.aspect || '3:4',
       cropTrimPct: typeof s.cropTrimPct === 'number' ? s.cropTrimPct : 1.5,
       upscaleMode: s.upscaleMode === 'crop' ? 'crop' : 'text',
+      tileBatchSize: typeof s.tileBatchSize === 'number' && s.tileBatchSize >= 0 ? s.tileBatchSize : 4,
       cooldownMs: typeof s.cooldownMs === 'number' ? s.cooldownMs : 1500,
       mainPrompt: typeof s.mainPrompt === 'string' ? s.mainPrompt : DEFAULT_MAIN_PROMPT,
       tileTextPrompt: typeof s.tileTextPrompt === 'string' ? s.tileTextPrompt : DEFAULT_TILE_TEXT_PROMPT,
+      tileBatchPrompt: typeof s.tileBatchPrompt === 'string' ? s.tileBatchPrompt : DEFAULT_TILE_BATCH_PROMPT,
       tileCropPrompt: typeof s.tileCropPrompt === 'string' ? s.tileCropPrompt : DEFAULT_TILE_CROP_PROMPT,
       regenPrompt: typeof s.regenPrompt === 'string' ? s.regenPrompt : DEFAULT_REGEN_PROMPT,
       presets: Array.isArray(s.presets) && s.presets.length ? s.presets : DEFAULT_PRESETS.slice(),
@@ -238,16 +245,95 @@
       .replace(/\{aspect\}/gi, String(aspect));
   }
 
+  /**
+   * Renders a single-tile prompt template with tile number, coordinates, position, and grid size.
+   *
+   * @param {string} template - Prompt template string.
+   * @param {number} tileNum - 1-based tile number.
+   * @param {number} rows - Grid row count.
+   * @param {number} cols - Grid column count.
+   * @returns {string} Rendered prompt string.
+   */
   function renderTileTemplate(template, tileNum, rows, cols) {
     const r = Math.floor((tileNum - 1) / cols) + 1;
     const c = ((tileNum - 1) % cols) + 1;
     const pos = tilePositionLabel(tileNum, rows, cols);
     return String(template || '')
       .replace(/\{tile\}/gi, String(tileNum))
+      .replace(/\{tiles\}/gi, String(tileNum))
+      .replace(/\{count\}/gi, '1')
       .replace(/\{row\}/gi, String(r))
       .replace(/\{col\}/gi, String(c))
       .replace(/\{pos\}/gi, pos)
+      .replace(/\{positions\}/gi, pos)
       .replace(/\{grid\}/gi, `${rows}x${cols}`);
+  }
+
+  /**
+   * Renders a parallel multi-tile prompt template for generating several tiles in one turn.
+   *
+   * @param {string} template - Batch prompt template string.
+   * @param {number[]} tileNums - Ordered 1-based tile numbers in this batch.
+   * @param {number} rows - Grid row count.
+   * @param {number} cols - Grid column count.
+   * @returns {string} Rendered batch prompt string.
+   */
+  function renderTileBatchTemplate(template, tileNums, rows, cols) {
+    const list = tileNums.join(', ');
+    const positions = tileNums.map((t) => tilePositionLabel(t, rows, cols)).join(', ');
+    return String(template || '')
+      .replace(/\{tiles\}/gi, list)
+      .replace(/\{tile\}/gi, list)
+      .replace(/\{count\}/gi, String(tileNums.length))
+      .replace(/\{positions\}/gi, positions)
+      .replace(/\{pos\}/gi, positions)
+      .replace(/\{grid\}/gi, `${rows}x${cols}`);
+  }
+
+  /**
+   * Splits an ordered list of tile numbers into chunks for parallel generation.
+   * A batchSize of 0 means all tiles in a single batch.
+   *
+   * @param {number[]} tileNums - Selected tile numbers.
+   * @param {number} batchSize - Maximum tiles per turn (0 = all in one batch).
+   * @returns {number[][]} Array of tile-number batches.
+   */
+  function chunkTiles(tileNums, batchSize) {
+    if (!tileNums.length) return [];
+    if (!batchSize || batchSize <= 0) return [tileNums.slice()];
+    const size = Math.max(1, Math.floor(batchSize));
+    const chunks = [];
+    for (let i = 0; i < tileNums.length; i += size) {
+      chunks.push(tileNums.slice(i, i + size));
+    }
+    return chunks;
+  }
+
+  /**
+   * Formats a compact human-readable label for a tile job (single or parallel batch).
+   *
+   * @param {number[]} tiles - Tile numbers in the job.
+   * @returns {string} Label such as "Tile 3" or "Tiles 1, 3, 6, 7".
+   */
+  function formatTilesLabel(tiles) {
+    return tiles.length === 1 ? `Tile ${tiles[0]}` : `Tiles ${tiles.join(', ')}`;
+  }
+
+  /**
+   * Builds the prompt text for a single-tile or parallel-batch job based on current state.
+   *
+   * @param {number[]} tiles - Tile numbers in the job.
+   * @param {'text'|'crop'} mode - Upscale mode.
+   * @returns {string} Rendered prompt text.
+   */
+  function buildTileJobPrompt(tiles, mode) {
+    if (mode === 'crop') {
+      return renderTileTemplate(state.tileCropPrompt, tiles[0], state.rows, state.cols);
+    }
+    if (tiles.length > 1) {
+      return renderTileBatchTemplate(state.tileBatchPrompt, tiles, state.rows, state.cols);
+    }
+    return renderTileTemplate(state.tileTextPrompt, tiles[0], state.rows, state.cols);
   }
 
   // ---------------------------------------------------------------------------
@@ -352,7 +438,7 @@
           const imgs = Array.from(r.querySelectorAll('generated-image img.image'));
           imgs.forEach((img, imgIdx) => {
             if (!img.src || img.naturalWidth === 0) return;
-            const kind = classifyGeneratedImage(queryText, img.alt || '', turnIdx);
+            const kind = classifyGeneratedImage(queryText, img.alt || '', turnIdx, imgIdx, imgs.length);
             results.push({
               id: `${turnIdx}-${imgIdx}-${img.src.slice(-12)}`,
               turnIdx: turnIdx + 1,
@@ -505,7 +591,14 @@
       throw new Error('Send button did not become enabled.');
     },
 
-    async sendAndWaitForCompletion({ prompt, files = [], onProgress, shouldAbort }) {
+    /**
+     * Sends a prompt (and optional files) to Gemini and waits until all expected generated
+     * images in the new model response have finished rendering.
+     *
+     * @param {{ prompt: string, files?: File[], expectedImageCount?: number, onProgress?: (msg: string) => void, shouldAbort?: () => boolean }} opts
+     * @returns {Promise<{ aborted: boolean, hasImage?: boolean, imageCount?: number }>}
+     */
+    async sendAndWaitForCompletion({ prompt, files = [], expectedImageCount = 1, onProgress, shouldAbort }) {
       const prevRespCount = document.querySelectorAll('model-response').length;
       const prevSrcs = new Set(
         Array.from(document.querySelectorAll('generated-image img.image')).map((i) => i.src)
@@ -533,9 +626,11 @@
         await sleep(300);
       }
 
-      // Phase 2: wait for generation to finish cleanly
-      onProgress?.('Generating image...');
-      const finishDeadline = Date.now() + 240000; // 4 min max
+      // Phase 2: wait for generation to finish cleanly (handles parallel multi-image responses)
+      const isParallel = expectedImageCount > 1;
+      onProgress?.(isParallel ? `Generating ${expectedImageCount} images in parallel...` : 'Generating image...');
+      const finishDeadline = Date.now() + (isParallel ? 360000 : 240000);
+      const settleMs = isParallel ? 1500 : 1200;
       let stableSince = 0;
 
       while (Date.now() < finishDeadline) {
@@ -546,19 +641,36 @@
         const latest = hasNewResponse ? responses[responses.length - 1] : null;
         const stopVisible = !!this.getStopButton();
 
-        if (latest && !stopVisible) {
+        if (latest) {
+          const genEls = Array.from(latest.querySelectorAll('generated-image'));
           const imgs = Array.from(latest.querySelectorAll('generated-image img.image'));
-          const hasLoadedNewImg = imgs.some(
+          const loadedNewImgs = imgs.filter(
             (i) => i.src && !prevSrcs.has(i.src) && i.naturalWidth > 0 && i.classList.contains('loaded')
           );
+
+          if (isParallel && loadedNewImgs.length > 0 && (stopVisible || loadedNewImgs.length < expectedImageCount)) {
+            onProgress?.(`Generating images (${loadedNewImgs.length}/${expectedImageCount} loaded)...`);
+          }
+
+          const activeLoader = latest.querySelector(
+            'generated-image .loader:not(:empty), mat-progress-bar, .response-streaming, processing-state'
+          );
+          const hasActiveLoader = !!(activeLoader && activeLoader.offsetParent !== null);
           const hasActions = !!latest.querySelector(
             'button[aria-label="Good response"], button[aria-label="Redo"], button[aria-label="Bad response"]'
           );
+          const allRenderedLoaded = genEls.length === 0 || loadedNewImgs.length >= genEls.length;
 
-          if (hasLoadedNewImg || hasActions) {
+          const ready =
+            !stopVisible &&
+            !hasActiveLoader &&
+            allRenderedLoaded &&
+            (loadedNewImgs.length >= expectedImageCount || hasActions);
+
+          if (ready) {
             if (!stableSince) stableSince = Date.now();
-            if (Date.now() - stableSince >= 1200) {
-              return { aborted: false, hasImage: hasLoadedNewImg };
+            if (Date.now() - stableSince >= settleMs) {
+              return { aborted: false, hasImage: loadedNewImgs.length > 0, imageCount: loadedNewImgs.length };
             }
           } else {
             stableSince = 0;
@@ -574,24 +686,62 @@
     },
   };
 
-  function classifyGeneratedImage(queryText, altText, turnIdx) {
+  /**
+   * Extracts an ordered list of tile numbers referenced in a prompt or alt text
+   * (e.g. "tile 1 3 6 7" or "tiles 1, 2, 3 and 4").
+   *
+   * @param {string} text - User prompt or image alt text.
+   * @returns {number[]} Ordered list of parsed tile numbers.
+   */
+  function extractTileNumbers(text) {
+    const match = String(text || '').match(
+      /\btiles?\s*#?\s*(\d+(?:\s*(?:,|&|\band\b|\s)\s*#?\d+)*)/i
+    );
+    if (!match) return [];
+    return (match[1].match(/\d+/g) || []).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  }
+
+  /**
+   * Classifies a generated image as a photoshoot grid or an individual tile/single image,
+   * mapping each image in a parallel multi-image response to its corresponding tile number.
+   *
+   * @param {string} queryText - User prompt text for this turn.
+   * @param {string} altText - Image alt attribute text.
+   * @param {number} turnIdx - 0-based turn index.
+   * @param {number} [imgIdx=0] - 0-based image index within the turn.
+   * @param {number} [totalImgsInTurn=1] - Total generated images in this turn.
+   * @returns {{ isGrid: boolean, tileNum: number|null, label: string }}
+   */
+  function classifyGeneratedImage(queryText, altText, turnIdx, imgIdx = 0, totalImgsInTurn = 1) {
     const q = (queryText || '').toLowerCase();
     const a = (altText || '').toLowerCase();
 
-    const tileMatch = q.match(/\btile\s*#?\s*(\d+)\b/i) || a.match(/\btile\s*#?\s*(\d+)\b/i);
+    const queryTiles = extractTileNumbers(q);
+    const altTiles = extractTileNumbers(a);
+    const tileNums = queryTiles.length ? queryTiles : altTiles;
+
     const isSinglePrompt =
-      /\b(separate image|standalone|upscale|single image|crop|isolating and reproducing tile)\b/i.test(q) ||
+      /\b(separate images?|individual images?|standalone|upscale|single image|crop|isolating and reproducing tile)\b/i.test(q) ||
       /\bisolating and reproducing tile\b/i.test(a);
     const isGridPrompt =
       /\b(\d+\s*[x×]\s*\d+|grid|photo\s*set|contact\s*sheet|regenerate the grid)\b/i.test(q) ||
       /\b(photo grid collage|\d+x\d+ photo grid)\b/i.test(a);
 
-    if (isSinglePrompt || (tileMatch && !isGridPrompt)) {
-      const tileNum = tileMatch ? Number(tileMatch[1]) : null;
+    if (totalImgsInTurn > 1 || isSinglePrompt || (tileNums.length > 0 && !isGridPrompt)) {
+      const tileNum =
+        tileNums.length > 1
+          ? tileNums[imgIdx] ?? null
+          : tileNums.length === 1 && totalImgsInTurn === 1
+          ? tileNums[0]
+          : null;
       return {
         isGrid: false,
         tileNum,
-        label: tileNum ? `Tile ${tileNum}` : `Single #${turnIdx + 1}`,
+        label: tileNum
+          ? `Tile ${tileNum}`
+          : totalImgsInTurn > 1
+          ? `Single ${turnIdx + 1}.${imgIdx + 1}`
+          : `Single #${turnIdx + 1}`,
       };
     }
     if (isGridPrompt || turnIdx === 0) {
@@ -2515,8 +2665,14 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Sequential Upscale Queue Runner
+  // Tile Upscale Queue Runner (Parallel Batches in Text Ref, Sequential in Crop)
   // ---------------------------------------------------------------------------
+  /**
+   * Runs the tile generation queue, batching tiles into parallel multi-image prompts
+   * in Text Ref mode (per state.tileBatchSize) or one-by-one in Crop & Upload mode.
+   *
+   * @returns {Promise<void>}
+   */
   async function startTileQueue() {
     if (runtime.queue.running) return;
     const source = runtime.detectedImages.find((i) => i.id === runtime.selectedImageId);
@@ -2529,12 +2685,17 @@
       return;
     }
 
+    const batches =
+      state.upscaleMode === 'crop'
+        ? runtime.selectedTiles.map((tileNum) => [tileNum])
+        : chunkTiles(runtime.selectedTiles, state.tileBatchSize);
+
     runtime.queue = {
       running: true,
       paused: false,
       abortRequested: false,
-      items: runtime.selectedTiles.map((tileNum) => ({
-        tileNum,
+      items: batches.map((tiles) => ({
+        tiles,
         mode: state.upscaleMode,
         status: 'pending',
       })),
@@ -2544,17 +2705,19 @@
 
     try {
       for (let i = 0; i < runtime.queue.items.length; i++) {
+        const job = runtime.queue.items[i];
+        const jobLabel = formatTilesLabel(job.tiles);
+
         // Handle pause
         while (runtime.queue.paused && !runtime.queue.abortRequested) {
-          runtime.queue.statusText = `Paused before tile ${runtime.queue.items[i].tileNum}`;
+          runtime.queue.statusText = `Paused before ${jobLabel}`;
           render();
           await sleep(300);
         }
         if (runtime.queue.abortRequested) break;
 
-        const job = runtime.queue.items[i];
         job.status = 'running';
-        runtime.queue.statusText = `Tile ${job.tileNum} (${i + 1}/${runtime.queue.items.length}): preparing...`;
+        runtime.queue.statusText = `${jobLabel} (${i + 1}/${runtime.queue.items.length}): preparing...`;
         render();
 
         try {
@@ -2566,16 +2729,15 @@
           }
           if (runtime.queue.abortRequested) break;
 
-          const template = job.mode === 'crop' ? state.tileCropPrompt : state.tileTextPrompt;
-          const prompt = renderTileTemplate(template, job.tileNum, state.rows, state.cols);
+          const prompt = buildTileJobPrompt(job.tiles, job.mode);
           const files = [];
 
           if (job.mode === 'crop') {
-            runtime.queue.statusText = `Tile ${job.tileNum}: cropping from grid...`;
+            runtime.queue.statusText = `${jobLabel}: cropping from grid...`;
             render();
             const cropped = await cropTileToFile(
               source.imgEl,
-              job.tileNum,
+              job.tiles[0],
               state.rows,
               state.cols,
               state.cropTrimPct
@@ -2586,8 +2748,9 @@
           const res = await GeminiDOM.sendAndWaitForCompletion({
             prompt,
             files,
+            expectedImageCount: job.tiles.length,
             onProgress: (txt) => {
-              runtime.queue.statusText = `Tile ${job.tileNum} (${i + 1}/${runtime.queue.items.length}): ${txt}`;
+              runtime.queue.statusText = `${jobLabel} (${i + 1}/${runtime.queue.items.length}): ${txt}`;
               render();
             },
             shouldAbort: () => runtime.queue.abortRequested,
@@ -2602,46 +2765,57 @@
           syncInlineImageButtons();
           render();
 
-          // Polite cooldown before next tile
+          // Polite cooldown before next batch
           if (i < runtime.queue.items.length - 1 && !runtime.queue.abortRequested) {
-            runtime.queue.statusText = `Done tile ${job.tileNum}. Cooling down...`;
+            runtime.queue.statusText = `Done ${jobLabel}. Cooling down...`;
             render();
             await sleep(state.cooldownMs);
           }
         } catch (err) {
           job.status = 'error';
           job.error = err.message || String(err);
-          showToast(`Tile ${job.tileNum} failed: ${job.error}`, 'error', 4500);
+          showToast(`${jobLabel} failed: ${job.error}`, 'error', 4500);
           render();
         }
       }
     } finally {
-      const doneCount = runtime.queue.items.filter((x) => x.status === 'done').length;
+      const totalTilesCount = runtime.queue.items.reduce((sum, x) => sum + x.tiles.length, 0);
+      const doneTilesCount = runtime.queue.items
+        .filter((x) => x.status === 'done')
+        .reduce((sum, x) => sum + x.tiles.length, 0);
       const aborted = runtime.queue.abortRequested;
       runtime.queue.running = false;
       runtime.queue.paused = false;
       runtime.queue.statusText = aborted
-        ? `Stopped (${doneCount}/${runtime.queue.items.length} completed)`
-        : `Finished ${doneCount}/${runtime.queue.items.length} tile${doneCount === 1 ? '' : 's'}`;
+        ? `Stopped (${doneTilesCount}/${totalTilesCount} tiles completed)`
+        : `Finished ${doneTilesCount}/${totalTilesCount} tile${doneTilesCount === 1 ? '' : 's'}`;
       syncInlineImageButtons();
       render();
       showToast(runtime.queue.statusText, aborted ? 'info' : 'success');
     }
   }
 
+  /**
+   * Fills Gemini's input box with the first tile or first parallel batch without sending.
+   *
+   * @returns {Promise<void>}
+   */
   async function fillFirstTileOnly() {
     const source = runtime.detectedImages.find((i) => i.id === runtime.selectedImageId);
     if (!source) return showToast('Select a source image first.', 'error');
-    const tileNum = runtime.selectedTiles[0];
-    if (!tileNum) return showToast('Click a tile on the grid first.', 'error');
+    if (!runtime.selectedTiles.length) return showToast('Click a tile on the grid first.', 'error');
+
+    const firstBatch =
+      state.upscaleMode === 'crop'
+        ? [runtime.selectedTiles[0]]
+        : chunkTiles(runtime.selectedTiles, state.tileBatchSize)[0];
 
     try {
-      const template = state.upscaleMode === 'crop' ? state.tileCropPrompt : state.tileTextPrompt;
-      const prompt = renderTileTemplate(template, tileNum, state.rows, state.cols);
+      const prompt = buildTileJobPrompt(firstBatch, state.upscaleMode);
       if (state.upscaleMode === 'crop') {
         const cropped = await cropTileToFile(
           source.imgEl,
-          tileNum,
+          firstBatch[0],
           state.rows,
           state.cols,
           state.cropTrimPct
@@ -2649,7 +2823,7 @@
         await GeminiDOM.attachFiles([cropped], (m) => showToast(m, 'info', 2000));
       }
       await GeminiDOM.setPromptText(prompt);
-      showToast(`Filled tile ${tileNum} into Gemini prompt box.`, 'success');
+      showToast(`Filled ${formatTilesLabel(firstBatch)} into Gemini prompt box.`, 'success');
     } catch (err) {
       showToast(err.message || String(err), 'error');
     }
@@ -2793,6 +2967,7 @@
     state.aspect = p.aspect || '3:4';
     state.mainPrompt = p.mainPrompt ?? state.mainPrompt;
     state.tileTextPrompt = p.tileTextPrompt ?? state.tileTextPrompt;
+    state.tileBatchPrompt = p.tileBatchPrompt ?? state.tileBatchPrompt;
     state.tileCropPrompt = p.tileCropPrompt ?? state.tileCropPrompt;
     persist();
     showToast(`Loaded preset "${p.name}"`, 'success', 2000);
@@ -2811,6 +2986,7 @@
         aspect: state.aspect,
         mainPrompt: state.mainPrompt,
         tileTextPrompt: state.tileTextPrompt,
+        tileBatchPrompt: state.tileBatchPrompt,
         tileCropPrompt: state.tileCropPrompt,
       };
       state.presets.push(newPreset);
@@ -2828,6 +3004,7 @@
       existing.aspect = state.aspect;
       existing.mainPrompt = state.mainPrompt;
       existing.tileTextPrompt = state.tileTextPrompt;
+      existing.tileBatchPrompt = state.tileBatchPrompt;
       existing.tileCropPrompt = state.tileCropPrompt;
       persist();
       showToast(`Updated preset "${existing.name}"`, 'success');
@@ -3272,24 +3449,64 @@
       );
     }
 
-    // Active tile prompt editor (Text Ref vs Crop & Upload)
+    // Active tile prompt editor (Parallel Batch vs Single Text Ref vs Crop & Upload)
     const isCropMode = state.upscaleMode === 'crop';
-    const activeTilePrompt = isCropMode ? state.tileCropPrompt : state.tileTextPrompt;
-    const sampleTile = runtime.selectedTiles[0] || 1;
+    const isParallelBatch = !isCropMode && state.tileBatchSize !== 1 && runtime.selectedTiles.length !== 1;
+    const activeTilePrompt = isCropMode
+      ? state.tileCropPrompt
+      : isParallelBatch
+      ? state.tileBatchPrompt
+      : state.tileTextPrompt;
+
+    const previewBatches =
+      !isCropMode && runtime.selectedTiles.length
+        ? chunkTiles(runtime.selectedTiles, state.tileBatchSize)
+        : [];
+    const sampleBatch = previewBatches.length
+      ? previewBatches[0]
+      : isParallelBatch
+      ? Array.from(
+          { length: Math.min(totalTiles, state.tileBatchSize > 0 ? state.tileBatchSize : Math.min(4, totalTiles)) },
+          (_, i) => i + 1
+        )
+      : [runtime.selectedTiles[0] || 1];
+
+    const renderPreviewText = (tpl) => {
+      const rendered = isParallelBatch
+        ? renderTileBatchTemplate(tpl, sampleBatch, state.rows, state.cols)
+        : renderTileTemplate(tpl, sampleBatch[0], state.rows, state.cols);
+      return previewBatches.length > 1 ? `Batch 1/${previewBatches.length}: ${rendered}` : rendered;
+    };
 
     const tileTextarea = h('textarea', {
       value: activeTilePrompt,
       dataset: { focusId: 'tile-prompt' },
       style: { minHeight: '70px' },
-      placeholder: isCropMode ? 'Prompt sent alongside the cropped tile image...' : 'Prompt for generating an individual tile...',
+      placeholder: isCropMode
+        ? 'Prompt sent alongside the cropped tile image...'
+        : isParallelBatch
+        ? 'Prompt for generating multiple tiles in parallel (use {tiles})...'
+        : 'Prompt for generating an individual tile...',
       onInput: (e) => {
         if (isCropMode) state.tileCropPrompt = e.target.value;
+        else if (isParallelBatch) state.tileBatchPrompt = e.target.value;
         else state.tileTextPrompt = e.target.value;
         persist();
         const pv = shadow.getElementById('gps-tile-preview');
-        if (pv) pv.textContent = renderTileTemplate(e.target.value, sampleTile, state.rows, state.cols);
+        if (pv) pv.textContent = renderPreviewText(e.target.value);
       },
     });
+
+    const batchOptions = [
+      { value: 1, label: '1 (Seq)' },
+      { value: 2, label: '2' },
+      { value: 3, label: '3' },
+      { value: 4, label: '4' },
+      { value: 0, label: 'All' },
+    ];
+    const activeTokens = isParallelBatch
+      ? ['{tiles}', '{count}', '{positions}', '{grid}']
+      : ['{tile}', '{row}', '{col}', '{pos}', '{grid}'];
 
     // Queue status panel
     const queueBox =
@@ -3354,7 +3571,7 @@
                 h(
                   'span',
                   { class: `q-chip ${job.status}`, title: job.error || job.status },
-                  `Tile ${job.tileNum} · ${
+                  `${formatTilesLabel(job.tiles)} · ${
                     job.status === 'done'
                       ? '✓'
                       : job.status === 'running'
@@ -3470,17 +3687,21 @@
         gridStage
       ),
 
-      // Section 2: Tile Upscale Mode + Editable Individual Tile Prompt
+      // Section 2: Tile Upscale Mode + Parallel Batch Size + Editable Tile Prompt
       h(
         'div',
         { class: 'section' },
         h(
           'div',
           { class: 'section-head' },
-          h('span', { class: 'section-title' }, 'Individual Tile Prompt'),
+          h(
+            'span',
+            { class: 'section-title' },
+            isCropMode ? 'Crop Tile Prompt' : isParallelBatch ? 'Parallel Tile Prompt' : 'Single Tile Prompt'
+          ),
           h(
             'div',
-            { class: 'segmented', title: 'Choose text reference or client-side crop & upload' },
+            { class: 'segmented', title: 'Choose text reference (supports parallel batches) or client-side crop & upload' },
             h(
               'button',
               {
@@ -3510,6 +3731,39 @@
           )
         ),
 
+        !isCropMode
+          ? h(
+              'div',
+              { class: 'row-between' },
+              h('span', { class: 'hint' }, 'Parallel batch:'),
+              h(
+                'div',
+                { class: 'row' },
+                batchOptions.map((opt) =>
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      class: `chip ${state.tileBatchSize === opt.value ? 'active' : ''}`,
+                      title:
+                        opt.value === 1
+                          ? 'Generate 1 tile per turn sequentially'
+                          : opt.value === 0
+                          ? 'Generate all selected tiles in a single turn'
+                          : `Generate up to ${opt.value} tiles per turn in parallel`,
+                      onClick: () => {
+                        state.tileBatchSize = opt.value;
+                        persist();
+                        render();
+                      },
+                    },
+                    opt.label
+                  )
+                )
+              )
+            )
+          : null,
+
         isCropMode
           ? h(
               'div',
@@ -3537,7 +3791,7 @@
           'div',
           { class: 'row' },
           h('span', { class: 'hint' }, 'Tokens:'),
-          ['{tile}', '{row}', '{col}', '{pos}', '{grid}'].map((tok) =>
+          activeTokens.map((tok) =>
             h(
               'button',
               {
@@ -3546,6 +3800,7 @@
                 onClick: () =>
                   insertTokenIntoTextarea(tileTextarea, tok, (v) => {
                     if (isCropMode) state.tileCropPrompt = v;
+                    else if (isParallelBatch) state.tileBatchPrompt = v;
                     else state.tileTextPrompt = v;
                     persist();
                   }),
@@ -3558,7 +3813,7 @@
         h(
           'div',
           { id: 'gps-tile-preview', class: 'preview-box' },
-          renderTileTemplate(activeTilePrompt, sampleTile, state.rows, state.cols)
+          renderPreviewText(activeTilePrompt)
         )
       ),
 
@@ -3773,6 +4028,25 @@
   function renderPanelFooter() {
     if (state.activeTab === 'tiles') {
       const isCropMode = state.upscaleMode === 'crop';
+      const count = runtime.selectedTiles.length;
+      const batches = !isCropMode && count ? chunkTiles(runtime.selectedTiles, state.tileBatchSize) : [];
+      const isParallel = !isCropMode && state.tileBatchSize !== 1 && count > 1;
+
+      let primaryLabel = 'Select Tiles Above';
+      if (count > 0) {
+        if (isCropMode) {
+          primaryLabel = `Upscale ${count} Tile${count > 1 ? 's' : ''} (Crop)`;
+        } else if (count === 1) {
+          primaryLabel = 'Upscale 1 Tile (Text)';
+        } else if (state.tileBatchSize === 1) {
+          primaryLabel = `Upscale ${count} Tiles (Sequential)`;
+        } else if (batches.length === 1) {
+          primaryLabel = `Generate ${count} Tiles in Parallel`;
+        } else {
+          primaryLabel = `Generate ${count} Tiles (${batches.length} batches)`;
+        }
+      }
+
       return h(
         'div',
         { class: 'gps-footer' },
@@ -3781,10 +4055,10 @@
           {
             type: 'button',
             class: 'btn',
-            disabled: !runtime.selectedTiles.length || runtime.queue.running,
+            disabled: !count || runtime.queue.running,
             onClick: fillFirstTileOnly,
           },
-          'Fill 1st'
+          isParallel ? (batches.length > 1 ? 'Fill 1st Batch' : 'Fill Prompt') : 'Fill 1st'
         ),
         h(
           'button',
@@ -3792,13 +4066,11 @@
             type: 'button',
             class: 'btn btn-primary',
             style: { flex: '1' },
-            disabled: !runtime.selectedTiles.length || runtime.queue.running,
+            disabled: !count || runtime.queue.running,
             onClick: startTileQueue,
           },
           ICONS.play(),
-          runtime.selectedTiles.length
-            ? `Upscale ${runtime.selectedTiles.length} Tile${runtime.selectedTiles.length > 1 ? 's' : ''} (${isCropMode ? 'Crop' : 'Text'})`
-            : 'Select Tiles Above'
+          primaryLabel
         )
       );
     }
