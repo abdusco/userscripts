@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Summary
 // @namespace    https://github.com/abdus/ytsummary
-// @version      1.2.1
+// @version      1.2.2
 // @description  Summarize YouTube video transcripts with your own OpenRouter API key.
 // @author       you
 // @match        https://www.youtube.com/*
@@ -439,7 +439,10 @@
     }
 
     /* Sticky Alt mode reveals summarize buttons over thumbnails (and the single-video button). */
-    .ytsum-thumb-host { position: relative !important; }
+    .ytsum-thumb-host {
+      position: relative !important;
+      isolation: isolate;
+    }
     .ytsum-thumb-btn {
       display: none;
       position: absolute;
@@ -456,7 +459,7 @@
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      z-index: 2147483000;
+      z-index: 1100;
       pointer-events: none;
       box-shadow: 0 4px 12px rgba(0,0,0,0.4);
       transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
@@ -950,7 +953,8 @@
             if (decoratedThumbs.has(anchor) || !anchor.querySelector("img")) continue;
             decoratedThumbs.add(anchor);
 
-            anchor.classList.add("ytsum-thumb-host");
+            const host = anchor.querySelector(".thumbnail-container") || anchor;
+            host.classList.add("ytsum-thumb-host");
             const btn = el(`<button type="button" class="ytsum-thumb-btn" title="Summarize this video">${ICON_PLAY}</button>`);
             btn.addEventListener("click", (e) => {
                 e.preventDefault();
@@ -958,7 +962,7 @@
                 const videoId = extractVideoId(anchor.getAttribute("href"));
                 if (videoId) handleSummarize(videoId);
             });
-            anchor.appendChild(btn);
+            host.appendChild(btn);
         }
     }
 
