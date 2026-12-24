@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Summary
 // @namespace    https://github.com/abdus/ytsummary
-// @version      1.2.0
+// @version      1.2.1
 // @description  Summarize YouTube video transcripts with your own OpenRouter API key.
 // @author       you
 // @match        https://www.youtube.com/*
@@ -76,8 +76,7 @@
         const tracks = player.captions?.playerCaptionsTracklistRenderer?.captionTracks;
         if (!tracks?.length) throw new Error("No transcripts available for this video");
 
-        const track =
-            PRIORITY_LANGUAGES.map((lang) => tracks.find((t) => t.languageCode === lang)).find(Boolean) || tracks[0];
+        const track = PRIORITY_LANGUAGES.map((lang) => tracks.find((t) => t.languageCode === lang)).find(Boolean) || tracks[0];
 
         const captionUrl = new URL(track.baseUrl);
         captionUrl.searchParams.set("fmt", "json3");
@@ -114,7 +113,7 @@
         return [
             `
             Write a detailed summary of the following YouTube video transcript${title ? ` titled "${title}"` : ""}.
-            Summarize in the original language if it's in English, Turkish or German, default to English if it's in any other language. Use proper Markdown, only inline formatting + headings + lists (no tables etc):
+            Summarize in the original language if it's in English, Turkish or German, default to English if it's in any other language. Use proper Markdown, only inline formatting + headings + lists (no tables etc). Do not repeat the video title at the top; start directly with the overview.
             Start with an overview covering the main narrative, argument, or content in detail. Use paragraphs. Do not give me a wall of text.
             Then, under the heading 'Key points', give me a list of 6-10 important points (more if the video is long or covers a lot of ground).
             `,
@@ -400,6 +399,11 @@
       border-radius: 5px;
       color: #f2f4f8;
     }
+    #ytsum-panel .ytsum-summary hr {
+      border: none;
+      border-top: 1px solid rgba(255,255,255,0.09);
+      margin: 14px 0;
+    }
 
     #ytsum-panel .ytsum-field { margin-bottom: 12px; }
     #ytsum-panel .ytsum-field label {
@@ -518,14 +522,31 @@
     }
 
     /**
-     * Convert basic Markdown (headings, paragraphs, lists, inline emphasis) to safe HTML.
-     * @param {string} markdown
+     * Normalize text for loose heading/title comparison.
+     * @param {string} str
      * @returns {string}
      */
-    function renderMarkdown(markdown) {
-        const lines = escapeHtml(markdown).split(/\r?\n/);
+    function normalizeHeading(str) {
+        return str
+            .toLowerCase()
+            .replace(/[`*_#"'“”‘’]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    /**
+     * Convert basic Markdown (headings, rules, paragraphs, lists, inline emphasis)
+     * to safe HTML, stripping a leading heading if it duplicates the video title.
+     * @param {string} markdown
+     * @param {string} [title]
+     * @returns {string}
+     */
+    function renderMarkdown(markdown, title = "") {
+        const lines = markdown.split(/\r?\n/);
+        const normalizedTitle = title ? normalizeHeading(title) : "";
         const out = [];
         let listTag = null;
+        let seenContent = false;
 
         const closeList = () => {
             if (listTag) {
@@ -541,11 +562,28 @@
                 continue;
             }
 
+            if (/^([-*_])(?:\s*\1){2,}$/.test(line)) {
+                closeList();
+                if (seenContent) out.push("<hr/>");
+                continue;
+            }
+
             const heading = line.match(/^#{1,6}\s+(.+)$/);
             if (heading) {
+                if (!seenContent && normalizedTitle && normalizeHeading(heading[1]) === normalizedTitle) {
+                    continue;
+                }
                 closeList();
-                out.push(`<h3>${formatInlineMarkdown(heading[1])}</h3>`);
+                seenContent = true;
+                out.push(`<h3>${formatInlineMarkdown(escapeHtml(heading[1]))}</h3>`);
                 continue;
+            }
+
+            if (!seenContent && normalizedTitle) {
+                const boldTitle = line.match(/^\*\*(.+)\*\*$/);
+                if (boldTitle && normalizeHeading(boldTitle[1]) === normalizedTitle) {
+                    continue;
+                }
             }
 
             const unordered = line.match(/^[-*•]\s+(.+)$/);
@@ -555,7 +593,8 @@
                     listTag = "ul";
                     out.push("<ul>");
                 }
-                out.push(`<li>${formatInlineMarkdown(unordered[1])}</li>`);
+                seenContent = true;
+                out.push(`<li>${formatInlineMarkdown(escapeHtml(unordered[1]))}</li>`);
                 continue;
             }
 
@@ -566,12 +605,14 @@
                     listTag = "ol";
                     out.push("<ol>");
                 }
-                out.push(`<li>${formatInlineMarkdown(ordered[1])}</li>`);
+                seenContent = true;
+                out.push(`<li>${formatInlineMarkdown(escapeHtml(ordered[1]))}</li>`);
                 continue;
             }
 
             closeList();
-            out.push(`<p>${formatInlineMarkdown(line)}</p>`);
+            seenContent = true;
+            out.push(`<p>${formatInlineMarkdown(escapeHtml(line))}</p>`);
         }
 
         closeList();
@@ -632,8 +673,7 @@
      */
     function renderMainView() {
         const showSummarizeBtn = state.status === "idle" || state.status === "error";
-        const displayTitle =
-            state.title || (extractVideoId(location.href) ? document.title.replace(/ - YouTube$/, "") : "");
+        const displayTitle = state.title || (extractVideoId(location.href) ? document.title.replace(/ - YouTube$/, "") : "");
 
         return `
       <div class="ytsum-header">
@@ -650,14 +690,14 @@
       </div>
       <div class="ytsum-body">
         ${displayTitle ? `<div class="ytsum-title">${escapeHtml(displayTitle)}</div>` : ""}
-        ${state.status === "loading" ? `<div class="ytsum-status"><span class="ytsum-spinner"></span><span>${escapeHtml(state.progress)}</span></div>` : ""}
+        ${state.status === "loading" ? `<div class="ytsum-status"><span class="ytsum-spinner"></span><span class="ytsum-status-text">${escapeHtml(state.progress)}</span></div>` : ""}
         ${state.status === "error" ? `<div class="ytsum-error">${escapeHtml(state.error)}</div>` : ""}
         ${
             showSummarizeBtn
                 ? `<button type="button" class="ytsum-primary" data-action="summarize">${state.status === "error" ? "Try again" : "Summarize this video"}</button>`
                 : ""
         }
-        ${state.summary ? `<div class="ytsum-summary">${renderMarkdown(state.summary)}</div>` : ""}
+        ${state.summary ? `<div class="ytsum-summary">${renderMarkdown(state.summary, displayTitle)}</div>` : ""}
       </div>
     `;
     }
@@ -676,14 +716,56 @@
     let renderScheduled = false;
 
     /**
-     * Coalesce rapid streaming updates into a single render per animation frame.
+     * Update only the streaming summary container in place so the loading spinner
+     * animation and scroll state are never reset between tokens.
+     */
+    function updateSummaryInPlace() {
+        if (panel.hidden || showingSettings) return;
+        const body = panel.querySelector(".ytsum-body");
+        if (!body) return;
+        let summaryEl = body.querySelector(".ytsum-summary");
+        if (!summaryEl) {
+            summaryEl = document.createElement("div");
+            summaryEl.className = "ytsum-summary";
+            body.appendChild(summaryEl);
+        }
+        const displayTitle =
+            state.title || (extractVideoId(location.href) ? document.title.replace(/ - YouTube$/, "") : "");
+        summaryEl.replaceChildren(...parseFragment(renderMarkdown(state.summary, displayTitle)).childNodes);
+    }
+
+    /**
+     * Update title and loading status text in place without recreating the spinner.
+     */
+    function updateLoadingInPlace() {
+        if (panel.hidden || showingSettings) return;
+        const body = panel.querySelector(".ytsum-body");
+        const statusText = body?.querySelector(".ytsum-status-text");
+        if (!body || !statusText) {
+            render();
+            return;
+        }
+        statusText.textContent = state.progress;
+        if (state.title) {
+            let titleEl = body.querySelector(".ytsum-title");
+            if (!titleEl) {
+                titleEl = document.createElement("div");
+                titleEl.className = "ytsum-title";
+                body.prepend(titleEl);
+            }
+            titleEl.textContent = state.title;
+        }
+    }
+
+    /**
+     * Coalesce rapid streaming updates into a single DOM update per animation frame.
      */
     function scheduleRender() {
         if (renderScheduled || panel.hidden) return;
         renderScheduled = true;
         requestAnimationFrame(() => {
             renderScheduled = false;
-            if (!panel.hidden) render();
+            updateSummaryInPlace();
         });
     }
 
@@ -747,7 +829,7 @@
             const { title, text } = await fetchTranscript(videoId, controller.signal);
             state.title = title;
             state.progress = "Summarizing…";
-            render();
+            updateLoadingInPlace();
 
             await streamSummary(
                 settings,
