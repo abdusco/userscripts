@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Summary
 // @namespace    https://github.com/abdus/ytsummary
-// @version      1.2.3
+// @version      1.2.4
 // @description  Summarize YouTube video transcripts with your own OpenRouter API key.
 // @author       you
 // @match        https://www.youtube.com/*
@@ -785,14 +785,13 @@
     }
 
     /**
-     * Set sticky Alt mode, showing buttons when active and hiding everything when inactive.
+     * Toggle sticky Alt mode to show or hide trigger buttons without closing the popup.
      * @param {boolean} active
      */
     function setAltActive(active) {
         altActive = active;
         document.documentElement.classList.toggle("ytsum-alt-active", active);
         updateToggleVisibility();
-        if (!active) closePanel();
     }
 
     /**
