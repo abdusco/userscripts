@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Summary
 // @namespace    https://github.com/abdus/ytsummary
-// @version      1.2.2
+// @version      1.2.3
 // @description  Summarize YouTube video transcripts with your own OpenRouter API key.
 // @author       you
 // @match        https://www.youtube.com/*
@@ -439,10 +439,7 @@
     }
 
     /* Sticky Alt mode reveals summarize buttons over thumbnails (and the single-video button). */
-    .ytsum-thumb-host {
-      position: relative !important;
-      isolation: isolate;
-    }
+    .ytsum-thumb-host { position: relative !important; }
     .ytsum-thumb-btn {
       display: none;
       position: absolute;
@@ -459,7 +456,7 @@
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      z-index: 1100;
+      z-index: 50;
       pointer-events: none;
       box-shadow: 0 4px 12px rgba(0,0,0,0.4);
       transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
