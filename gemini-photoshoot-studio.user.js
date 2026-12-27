@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Gemini Photoshoot Studio
 // @namespace    https://gemini.google.com/
-// @version      1.0.7
+// @version      1.0.8
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/gemini-photoshoot-studio.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/gemini-photoshoot-studio.user.js
 // @description  Photoshoot grid prompt builder, multi-reference uploader, interactive tile picker (parallel batch & crop-upload), upscale queue, and parallel full-size batch downloader for Gemini. Toggle via Alt/Option.
 // @author       Abdus
 // @match        https://gemini.google.com/*

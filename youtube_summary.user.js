@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         YT Summary
 // @namespace    https://github.com/abdus/ytsummary
-// @version      1.2.4
+// @version      1.2.5
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/youtube_summary.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/youtube_summary.user.js
 // @description  Summarize YouTube video transcripts with your own OpenRouter API key.
 // @author       you
 // @match        https://www.youtube.com/*

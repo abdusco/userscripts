@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Hover Video Speed Controls
 // @namespace    https://github.com/
-// @version      1.1.0
+// @version      1.1.1
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/videospeed.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/videospeed.user.js
 // @description  Change the playback speed of the video under your cursor with < and >.
 // @match        *://*/*
 // @exclude      *://youtube.com/*

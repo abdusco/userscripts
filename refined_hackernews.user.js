@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Refined Hacker News - Essential Features
 // @namespace    https://github.com/plibither8/refined-hacker-news
-// @version      1.4
+// @version      1.5
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/refined_hackernews.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/refined_hackernews.user.js
 // @description  Essential Hacker News enhancements: reply without leaving page, keyboard navigation, easy favorites, and hover info
 // @author       Mihir Chaturvedi (converted to userscript)
 // @match        https://news.ycombinator.com/*

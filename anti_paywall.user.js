@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         anti paywall
 // @namespace    http://tampermonkey.net/
-// @version      0.16
+// @version      0.17
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/anti_paywall.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/anti_paywall.user.js
 // @description  try to take over the world!
 // @author       https://github.com/abdusco
 // @match        *://*/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=nytimes.com
-// @updateURL    https://github.com/abdusco/userscripts/raw/refs/heads/master/anti_paywall.user.js
-// @downloadURL  https://github.com/abdusco/userscripts/raw/refs/heads/master/anti_paywall.user.js
 // @grant        none
 // ==/UserScript==
 

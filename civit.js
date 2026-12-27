@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Civitai Masonry Feed - Ultra Edition v4.26
 // @namespace    http://tampermonkey.net/
-// @version      4.26
+// @version      4.27
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/civit.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/civit.js
 // @description  Restored Cursor Persistence + Scoped UI + Persistent Filter
 // @author       Assistant
 // @match        https://civitai.com/*

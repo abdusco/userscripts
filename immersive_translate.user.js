@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Simple Immersive Translate (BYOK)
 // @namespace    https://github.com/local/simple-immersive-translate
-// @version      0.1.3
+// @version      0.1.4
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/immersive_translate.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/immersive_translate.user.js
 // @description  Paragraph-by-paragraph bilingual page translation using your own OpenAI-compatible API key.
 // @author       you
 // @match        *://*/*
