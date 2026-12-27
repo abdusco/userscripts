@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Refined Hacker News - Essential Features
 // @namespace    https://github.com/plibither8/refined-hacker-news
-// @version      1.3
+// @version      1.4
 // @description  Essential Hacker News enhancements: reply without leaving page, keyboard navigation, easy favorites, and hover info
 // @author       Mihir Chaturvedi (converted to userscript)
 // @match        https://news.ycombinator.com/*
@@ -819,8 +819,70 @@
     }
 
     // ============================================================================
-    // FEATURE 5: COLLAPSE ROOT COMMENT
+    // FEATURE 5: COLLAPSE COMMENT THREADS
     // ============================================================================
+
+    /** Remember collapsed threads across reloads and paginated views of this item. */
+    function initCollapsedThreads() {
+        const itemId = new URLSearchParams(window.location.search).get("id");
+        if (!itemId) return;
+
+        const key = `rhn_collapsedThreads:${itemId}`;
+        const stored = sessionStorage.getItem(key);
+        let collapsed = new Set();
+        try {
+            const ids = JSON.parse(stored);
+            if (Array.isArray(ids)) collapsed = new Set(ids);
+        } catch {
+            // Replace invalid data with the current page's state.
+        }
+
+        /** Keep storage failures from interfering with normal comment toggles. */
+        function save() {
+            try {
+                if (collapsed.size) sessionStorage.setItem(key, JSON.stringify([...collapsed]));
+                else sessionStorage.removeItem(key);
+            } catch (error) {
+                console.error("Failed to save collapsed threads", error);
+            }
+        }
+
+        // HN stops click propagation, so watch the resulting state on each row.
+        const observer = new MutationObserver((changes) => {
+            let changed = false;
+            for (const { target: row } of changes) {
+                const isCollapsed = row.classList.contains("coll");
+                if (isCollapsed === collapsed.has(row.id)) continue;
+                if (isCollapsed) collapsed.add(row.id);
+                else collapsed.delete(row.id);
+                changed = true;
+            }
+            if (changed) save();
+        });
+
+        // Mirror HN's display changes without sending a collapse request on reload.
+        let hiddenBelow = Infinity;
+        for (const row of getAllComments()) {
+            observer.observe(row, { attributeFilter: ["class"] });
+            const depth = Number(row.querySelector("td.ind")?.getAttribute("indent") ?? getCommentIndentation(row));
+            if (depth > hiddenBelow) row.classList.add("noshow");
+            else hiddenBelow = Infinity;
+
+            if (row.classList.contains("coll")) collapsed.add(row.id);
+            if (!collapsed.has(row.id)) continue;
+
+            const toggle = row.querySelector("a.togg");
+            if (!toggle) continue;
+            hiddenBelow = Math.min(hiddenBelow, depth);
+            if (row.classList.contains("coll")) continue;
+
+            row.classList.add("coll");
+            row.querySelector(".votelinks")?.classList.add("nosee");
+            row.querySelector(".comment")?.classList.add("noshow");
+            toggle.textContent = `[${toggle.getAttribute("n")} more]`;
+        }
+        save();
+    }
 
     function initCollapseRootComment() {
         const comments = getAllComments();
@@ -1313,6 +1375,14 @@
 
         // Initialize features based on page type
         const path = window.location.pathname;
+
+        if (path === "/item") {
+            try {
+                initCollapsedThreads();
+            } catch (error) {
+                console.error("Failed to initialize collapsed threads", error);
+            }
+        }
 
         // Feature 1: Reply without leaving page (comment pages only, requires login)
         if ((path === "/item" || path.includes("/item?")) && document.querySelector("a#me")) {
