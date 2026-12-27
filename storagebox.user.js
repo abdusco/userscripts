@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Storagebox enhancements
 // @namespace    http://tampermonkey.net/
-// @version      0.8
+// @version      0.10
+// @updateURL    https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/storagebox.user.js
+// @downloadURL  https://raw.githubusercontent.com/abdusco/userscripts/refs/heads/master/storagebox.user.js
 // @description  try to take over the world!
 // @author       You
-// @match        https://u201686.your-storagebox.de/*
+// @match        https://*.your-storagebox.de/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=your-storagebox.de
 // @grant        none
 // ==/UserScript==
@@ -13,14 +15,22 @@
     "use strict";
 
     const store = {
+        /** @returns {string} The saved filter for the current path. */
         get input() {
             return localStorage.getItem(`${location.pathname}:input`) ?? "";
         },
+        /** @param {string} v Filter to save for the current path. */
         set input(v) {
             localStorage.setItem(`${location.pathname}:input`, v);
         },
     };
 
+    /**
+     * Delay a function call until calls have stopped for the given interval.
+     * @param {Function} fn Function to call.
+     * @param {number} delay Delay in milliseconds.
+     * @returns {Function} Debounced function.
+     */
     function debounce(fn, delay) {
         let timeoutId;
         return function (...args) {
@@ -29,6 +39,7 @@
         };
     }
 
+    /** Add the filter and playback styles to the page. */
     function setupStyles() {
         const style = document.createElement("style");
         style.textContent = `
@@ -93,7 +104,7 @@ td {
 #storagebox-filter details { margin-top: 5px; color: #aebac7; font-size: 12px; }
 #storagebox-filter summary { cursor: pointer; }
 #storagebox-filter .play-credentials { display: flex; gap: 8px; margin-top: 8px; }
-tbody a.play[href^="alfred://runtrigger/dev.abdus.alfred.media/mpv/"],
+tbody a.play[href^="alfred://"],
 tbody a.storagebox-play { display: none; }
 body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video {
   color: #a9e7b6;
@@ -108,19 +119,11 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
         document.head.appendChild(style);
     }
 
-    function getPlayCredentials() {
-        // Reuse credentials from existing play links when another script supplied them.
-        const existingPlay = document.querySelector('a.play[href^="alfred://runtrigger/dev.abdus.alfred.media/mpv/"]');
-        if (existingPlay) {
-            try {
-                const target = new URL(new URL(existingPlay.href).searchParams.get("argument"));
-                if (target.username) return { username: target.username, password: target.password };
-            } catch (error) {
-                // The credentials can be entered in the panel instead.
-            }
-        }
-    }
-
+    /**
+     * Create the filter and playback controls.
+     * @param {{username: string, password: string}} [playCredentials] URL-encoded playback credentials.
+     * @returns {{panel: HTMLElement, input: HTMLInputElement, status: HTMLElement, hint: HTMLElement, username: HTMLInputElement, password: HTMLInputElement}} Panel controls.
+     */
     function setupPanel(playCredentials) {
         const panel = document.createElement("section");
         panel.id = "storagebox-filter";
@@ -161,6 +164,13 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
         return { panel, input, status, hint, username, password };
     }
 
+    /**
+     * Set up video playback links and random playlist controls.
+     * @param {Array<{element: HTMLTableRowElement, text: string}>} rows Directory rows.
+     * @param {{panel: HTMLElement, hint: HTMLElement, username: HTMLInputElement, password: HTMLInputElement}} controls Panel controls.
+     * @param {function(string): boolean} filter Apply the current filter.
+     * @param {HTMLInputElement} input Filter input.
+     */
     function setupPlayback(rows, { panel, hint, username, password }, filter, input) {
         const videos = [];
         for (const row of rows) {
@@ -173,6 +183,7 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
 
         let playMode = false;
         let altPressed = false;
+        /** Update video links and the panel to reflect the current play mode. */
         function updatePlayLinks() {
             for (const video of videos) {
                 if (!playMode) {
@@ -225,6 +236,13 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
         });
     }
 
+    /**
+     * Build a playlist of up to 100 randomly selected videos.
+     * @param {Array<{url: string}>} candidates Available videos.
+     * @param {string} username Playback username.
+     * @param {string} password Playback password.
+     * @returns {string} Newline-separated URLs with credentials.
+     */
     function makePlaylist(candidates, username, password) {
         const shuffled = [...candidates];
         for (let i = shuffled.length - 1; i > 0; i--) {
@@ -242,7 +260,18 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
             .join("\n");
     }
 
+    /**
+     * Set up directory filtering and restore the saved filter.
+     * @param {Array<{element: HTMLTableRowElement, text: string}>} rows Directory rows.
+     * @param {{panel: HTMLElement, input: HTMLInputElement, status: HTMLElement, hint: HTMLElement}} controls Panel controls.
+     * @returns {function(string): boolean} Function that applies a filter and reports whether it is valid.
+     */
     function setupFilter(rows, { panel, input, status, hint }) {
+        /**
+         * Show rows matching a case-insensitive regular expression.
+         * @param {string} text Regular expression to apply.
+         * @returns {boolean} Whether the expression is valid.
+         */
         function filter(text) {
             let regex;
             try {
@@ -288,13 +317,14 @@ body.storagebox-play-mode tbody td:nth-child(2) a.storagebox-video::before { con
         return filter;
     }
 
+    /** Initialize the page enhancements. */
     function init() {
         setupStyles();
         // Read text once without forcing layout after each visibility change.
         const rows = Array.from(document.querySelectorAll("tbody tr"))
             .filter((row) => row.querySelector("td"))
             .map((row) => ({ element: row, text: row.textContent }));
-        const controls = setupPanel(getPlayCredentials());
+        const controls = setupPanel();
         const filter = setupFilter(rows, controls);
         setupPlayback(rows, controls, filter, controls.input);
     }
